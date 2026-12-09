@@ -19,7 +19,7 @@ test_metadata:
     - CategorySweepMonkey
   features:
     - tablets
-  team_ownership: core-qa
+  team_ownership: scylladb/core-qa
 
 n_db_nodes: 6
 n_loaders: 2
