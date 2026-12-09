@@ -11,37 +11,36 @@
 #
 # Copyright (c) 2020 ScyllaDB
 
-from textwrap import dedent
-from typing import List, Dict, ParamSpec, TypeVar
-from functools import cached_property
-from collections.abc import Callable
-
-import tempfile
 import json
-import yaml
+import tempfile
+from collections.abc import Callable
+from functools import cached_property
+from textwrap import dedent
+from typing import Dict, List, ParamSpec, TypeVar
+
 import tenacity
+import yaml
 from google.cloud import compute_v1
 
-from sdcm import sct_abs_path, cluster
-from sdcm.wait import exponential_retry
+from sdcm import cluster, sct_abs_path
+from sdcm.cluster_gce import MonitorSetGCE, gce_instance_node_index
+from sdcm.cluster_k8s import BaseScyllaPodContainer, CloudK8sNodePool, KubernetesCluster, ScyllaPodCluster
+from sdcm.keystore import KeyStore
+from sdcm.nemesis.utils.node_allocator import mark_new_nodes_as_running_nemesis
+from sdcm.provision.network_configuration import ssh_connection_ip_type
+from sdcm.remote import LOCALRUNNER
+from sdcm.utils.ci_tools import get_test_name
 from sdcm.utils.common import list_instances_gce
-from sdcm.utils.k8s import ApiCallRateLimiter, TokenUpdateThread
 from sdcm.utils.gce_utils import (
     GcloudContainerMixin,
     GcloudContextManager,
+    gce_private_addresses,
+    gce_public_addresses,
     get_gce_compute_instances_client,
     wait_for_extended_operation,
-    gce_public_addresses,
-    gce_private_addresses,
 )
-from sdcm.utils.ci_tools import get_test_name
-from sdcm.nemesis.utils.node_allocator import mark_new_nodes_as_running_nemesis
-from sdcm.cluster_k8s import KubernetesCluster, ScyllaPodCluster, BaseScyllaPodContainer, CloudK8sNodePool
-from sdcm.cluster_gce import MonitorSetGCE, gce_instance_node_index
-from sdcm.provision.network_configuration import ssh_connection_ip_type
-from sdcm.keystore import KeyStore
-from sdcm.remote import LOCALRUNNER
-
+from sdcm.utils.k8s import ApiCallRateLimiter, TokenUpdateThread
+from sdcm.wait import exponential_retry
 
 GKE_API_CALL_RATE_LIMIT = 5  # ops/s
 GKE_API_CALL_QUEUE_SIZE = 1000  # ops
@@ -595,10 +594,7 @@ class GkeScyllaPodContainer(BaseScyllaPodContainer):
             ) from None
 
     def terminate_k8s_node(self):
-        """
-        Delete kubernetes node, which will terminate scylla node that is running on it
-        """
-
+        """Delete kubernetes node, which will terminate scylla node that is running on it"""
         # There is a bug in GCE, it keeps instance running when kubernetes node is deleted via kubectl
         # As result GKE infrastructure does not allow you to add a node to the cluster
         # In order to fix that we have to delete instance manually and add a node to the cluster
@@ -670,7 +666,9 @@ class MonitorSetGKE(MonitorSetGCE):
         # always confined to a single zone, so there is nothing to filter by rack.
         if not self.monitor_id:
             raise ValueError("'monitor_id' must exist")
-        instances_by_nodetype = list_instances_gce(tags_dict={"MonitorId": self.monitor_id, "NodeType": self.node_type})
+        instances_by_nodetype = list_instances_gce(
+            tags_dict={"MonitorId": self.monitor_id, "NodeType": self.node_type}, running=True
+        )
         instances_by_zone = self._get_instances_by_prefix(dc_idx)
         instances = []
         # Use ssh_connection_ip_type from params if _node_public_ips is not yet set (during __init__)

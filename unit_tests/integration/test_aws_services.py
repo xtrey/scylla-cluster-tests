@@ -4,20 +4,21 @@ import os
 import stat
 from pathlib import Path
 
-import pytest
 import boto3
+import pytest
+
 # we need to set the environment variable before importing moto
 # otherwise it won't pick it up
 
 os.environ["MOTO_AMIS_PATH"] = str(Path(__file__).parents[1] / "test_data" / "mocked_ami_data.json")
 from moto.server import ThreadedMotoServer
 
-from sdcm.keystore import KEYSTORE_S3_BUCKET, KEYSTORE_SM_PREFIX, KEYSTORE_SM_REGION, KeyStore
-from sdcm.utils.aws_region import AwsRegion
-from sdcm.sct_provision.common.layout import SCTProvisionLayout, create_sct_configuration
-from sdcm.utils.common import get_scylla_ami_versions
 from sdcm.ec2_client import EC2ClientWrapper
+from sdcm.keystore import KEYSTORE_S3_BUCKET, KEYSTORE_SM_PREFIX, KEYSTORE_SM_REGION, KeyStore
+from sdcm.sct_provision.common.layout import SCTProvisionLayout, create_sct_configuration
+from sdcm.utils.aws_region import AwsRegion
 from sdcm.utils.aws_utils import tags_as_ec2_tags
+from sdcm.utils.common import get_scylla_ami_versions
 from sdcm.utils.context_managers import environment
 from sdcm.utils.version_utils import parse_scylla_version_tag
 
@@ -63,6 +64,7 @@ def keystore_configure(moto_server):
         "aws_images_role.json": (
             b'{"role_arn": "arn:aws:iam::123456789012:role/role-name", "role_session_name": "role-session-name"}'
         ),
+        "builder_ssh_sources.json": b'{"jenkins": ["192.0.2.10/32"]}',
     }
     for file in ("scylla_test_id_ed25519", "scylla_test_id_ed25519.pub"):
         entries[file] = (Path("~/.ssh").expanduser() / file).read_bytes()
@@ -102,9 +104,7 @@ def test_01_keystore() -> None:
 
 
 def test_02_keystore_sync(tmp_path) -> None:
-    """
-    Validate the sync is working and setting right permissions.
-    """
+    """Validate the sync is working and setting right permissions."""
     k = KeyStore()
     k.sync(keys=["scylla_test_id_ed25519", "scylla_test_id_ed25519.pub"], local_path=tmp_path, permissions=0o0600)
 
@@ -165,7 +165,6 @@ def test_04b_get_scylla_ami_versions_full_tag() -> None:
     This test uses the mocked AWS infrastructure provided by moto,
     which loads AMI data from mocked_ami_data.json.
     """
-
     # Full version tag that exists in mocked_ami_data.json
     full_version_tag = "2024.2.5-0.20250221.cb9e2a54ae6d-1"
 

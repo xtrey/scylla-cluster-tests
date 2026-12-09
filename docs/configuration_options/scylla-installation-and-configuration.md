@@ -304,9 +304,9 @@ When defined true, will install and start saslauthd service
 
 ## **scylla_apt_keys** / SCT_SCYLLA_APT_KEYS
 
-APT keys for ScyllaDB repos
+APT keys for ScyllaDB repos. A key that ScyllaDB publishes on downloads.scylladb.com is fetched from there first; any other key comes from public keyservers
 
-**default:** ['17723034C56D4B19', '5E08FBD8B5D6EC9C', 'D0A112E067426AB2', '491C93B9DE7496A7', 'A43E06657BAC99E3', 'C503C686B007F39E']
+**default:** ['A43E06657BAC99E3', 'C503C686B007F39E']
 
 **type:** str | list[str] → list[str] (appendable)
 
@@ -347,17 +347,6 @@ Distro and family for the DB node image, e.g. 'ubuntu-jammy' or 'debian-bookworm
 - `centos`: docker
 
 
-<a id="scylla_linux_distro_loader"></a>
-
-## **scylla_linux_distro_loader** / SCT_SCYLLA_LINUX_DISTRO_LOADER
-
-Distro and family for the loader node image. Independent of the DB nodes, so loaders can run a different distro.
-
-**default:** ubuntu-jammy
-
-**type:** str
-
-
 <a id="scylla_network_config"></a>
 
 ## **scylla_network_config** / SCT_SCYLLA_NETWORK_CONFIG
@@ -381,6 +370,17 @@ Url to the repo of scylla version to install scylla. Can provide specific versio
 **default:** N/A
 
 **type:** str (appendable)
+
+
+<a id="scylla_setup_no_raid"></a>
+
+## **scylla_setup_no_raid** / SCT_SCYLLA_SETUP_NO_RAID
+
+Run scylla_setup with --no-raid-setup: no data disk is detected or formatted, and<br>/var/lib/scylla stays a directory on the root filesystem, which must be XFS.<br>For hosts without a free disk, e.g. a bare-metal host whose only disk holds the OS.
+
+**default:** False
+
+**type:** bool
 
 
 <a id="scylla_version"></a>

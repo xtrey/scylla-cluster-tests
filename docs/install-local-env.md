@@ -19,12 +19,17 @@ Before you begin, ensure you have the following installed on your system:
 
 - Git
 - Basic system development tools (build-essential, or equivalent for your distro)
+- CMake, OpenSSL and zlib headers (`cmake libssl-dev zlib1g-dev` on Ubuntu, `cmake openssl-devel zlib-devel` on Fedora,
+  `brew install cmake openssl` on macOS). `ssh2-python` has no Python 3.15 wheels yet and builds its bundled libssh2
+  from source.
 
 ## Installation
 
 ### 1. Install uv
 
 [uv](https://docs.astral.sh/uv/) is a fast Python package installer and resolver, written in Rust.
+SCT needs uv 0.13.0 or newer (enforced by `required-version` in `pyproject.toml`); older uv resolves
+Python 3.15 to a pre-release that current binary wheels can't load. Run `uv self update` if needed.
 
 #### On Linux/macOS:
 ```bash

@@ -12,23 +12,23 @@
 # Copyright (c) 2020 ScyllaDB
 from __future__ import annotations
 
-import sys
-import time
-import logging
 import datetime
 import json
+import logging
 import os
-from functools import wraps, partial, cached_property
-from typing import Optional, Callable, TYPE_CHECKING
+import sys
+import time
+from functools import cached_property, partial, wraps
+from typing import TYPE_CHECKING, Callable, Optional
 
 from botocore.exceptions import ClientError
 from google.api_core.exceptions import ServiceUnavailable
 
 from sdcm.argus_results import send_result_to_argus
+from sdcm.exceptions import UnsupportedNemesis
 from sdcm.sct_events import Severity
 from sdcm.sct_events.database import DatabaseLogEvent
 from sdcm.sct_events.event_counter import EventCounterContextManager
-from sdcm.exceptions import UnsupportedNemesis
 from sdcm.sct_events.system import TestFrameworkEvent
 from sdcm.utils.cluster_tools import check_cluster_layout
 
@@ -43,9 +43,7 @@ class Retry(Exception):
 
 
 class retrying:
-    """
-    Used as a decorator to retry function run that can possibly fail with allowed exceptions list
-    """
+    """Used as a decorator to retry function run that can possibly fail with allowed exceptions list"""
 
     def __init__(
         self, n=3, sleep_time=1, allowed_exceptions=(Exception,), message="", timeout=0, raise_on_exceeded=True
@@ -143,7 +141,6 @@ def measure_time(func):
     For an input given function, it returns a wrapper function that returns how long it takes to execute, and the function's result.
 
     Example:
-
     @measure_time
     def _run_repair(self, node):
         result = node.run_nodetool(sub_cmd='repair')
@@ -165,11 +162,19 @@ def measure_time(func):
 
 
 def _find_hdr_tags(*args):
+    """Find the HDR tags to build the histograms of a latency cycle from.
+
+    An explicit None never counts as found: a caller that takes an optional 'hdr_tags'
+    argument forwards it unconditionally, and returning that None hands the caller a value
+    it cannot iterate instead of falling through to the remaining sources. An empty list is
+    returned as it is - a nemesis carries one until a test populates it, and reporting a
+    cycle without HDR histograms is a valid outcome. Raises ValueError when nothing is found.
+    """
     for input_arg in args:
-        if isinstance(input_arg, dict) and "hdr_tags" in input_arg:
+        if isinstance(input_arg, dict) and input_arg.get("hdr_tags") is not None:
             # NOTE: case when some method has 'hdr_tags' kwarg
             return input_arg["hdr_tags"]
-        elif hasattr(input_arg, "hdr_tags"):
+        elif getattr(input_arg, "hdr_tags", None) is not None:
             # NOTE: case of 'stress_queue.hdr_tags' and 'nemesis.hdr_tags'
             return input_arg.hdr_tags
         elif isinstance(input_arg, (list, tuple)):
@@ -211,8 +216,8 @@ def latency_calculator_decorator(  # noqa: PLR0915
     def wrapper(func):
         @wraps(func)
         def wrapped(*args, **kwargs):  # noqa: PLR0912, PLR0914
-            from sdcm.tester import ClusterTester  # noqa: PLC0415
             from sdcm.nemesis import NemesisRunner  # noqa: PLC0415
+            from sdcm.tester import ClusterTester  # noqa: PLC0415
 
             start = time.time()
             # If the decorator is applied dynamically, "self" argument is not transferred  via "args" and may be found in bounded function

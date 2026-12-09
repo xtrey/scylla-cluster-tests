@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 import logging
-import sys
-import re
 import os
+import re
+import sys
 
 from sdcm.utils.parallel_object import ParallelObjectException
 from sdcm.utils.session import create_retry_session
 from sdcm.utils.version_utils import (
-    is_enterprise,
+    ComparableScyllaVersion,
     get_all_versions,
     get_branch_version,
-    ComparableScyllaVersion,
     get_s3_scylla_repos_mapping,
+    is_enterprise,
 )
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
@@ -76,7 +76,7 @@ class UpgradeBaseVersion:
 
     def get_version(self, scylla_version: str = None) -> str:
         """
-        return scylla product name and major version. if scylla_version isn't assigned,
+        Return scylla product name and major version. if scylla_version isn't assigned,
         we will try to get the major version from the scylla_repo url.
         """
         LOGGER.info("Getting scylla product and major version for upgrade versions listing...")
@@ -264,9 +264,7 @@ class UpgradeBaseVersion:
         return base_version_list
 
     def get_version_list(self) -> tuple[list, list]:
-        """
-        return all supported releases versions, and the supported base versions of upgrade test.
-        """
+        """Return all supported releases versions, and the supported base versions of upgrade test."""
         LOGGER.info("Getting the supported releases version list...")
         supported_versions = []
 

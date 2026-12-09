@@ -12,30 +12,30 @@
 # Copyright (c) 2020 ScyllaDB
 
 import io
+import itertools
+import logging
 import os
 import re
-import logging
 import warnings
+from functools import cache
 from pprint import pformat
 from types import SimpleNamespace
-from typing import List, Optional, Union, Any, Tuple, Protocol
-from functools import cache
-import itertools
+from typing import Any, List, Optional, Protocol, Tuple, Union
 
-import docker
 from docker.api.client import APIClient
-from docker.errors import DockerException, NotFound, ImageNotFound, NullResource, BuildError
-from docker.models.images import Image
+from docker.errors import BuildError, DockerException, ImageNotFound, NotFound, NullResource
 from docker.models.containers import Container
+from docker.models.images import Image
 from docker.utils import socket as docker_socket
 from docker.utils.json_stream import json_stream
 from docker.utils.socket import consume_socket_output, demux_adaptor, frames_iter
 
+import docker
+from sdcm.keystore import KeyStore, pub_key_from_private_key_file
 from sdcm.remote import LOCALRUNNER
 from sdcm.remote.base import CommandRunner
 from sdcm.remote.remote_file import remote_file
-from sdcm.keystore import pub_key_from_private_key_file, KeyStore
-from sdcm.utils.decorators import retrying, Retry
+from sdcm.utils.decorators import Retry, retrying
 
 DOCKER_API_CALL_TIMEOUT = 180  # seconds
 
@@ -415,9 +415,7 @@ class ContainerManager:
     def get_host_volume_path(
         cls, instance: INodeWithContainerManager, container_name: str, path_in_container: str
     ) -> str:
-        """
-        Return directory on the host that is mounted into the container to path `path_in_container`
-        """
+        """Return directory on the host that is mounted into the container to path `path_in_container`"""
         container = cls.get_container(instance, container_name, raise_not_found_exc=False)
         if not container:
             return ""
@@ -485,7 +483,7 @@ class ContainerManager:
     @classmethod
     def build_with_progress_prints(cls, docker_client, image_tag, **kwargs):
         """
-        build image while printing the progress to log
+        Build image while printing the progress to log
 
         this is using the low level api.build, and the logic
         is copied from images.build command, but with added logging

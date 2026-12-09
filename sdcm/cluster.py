@@ -16,220 +16,56 @@ from __future__ import annotations
 import contextlib
 import copy
 import ipaddress
-import queue
+import itertools
+import json
 import logging
 import os
+import queue
+import random
+import re
+import shlex
 import shutil
 import socket
 import ssl
 import sys
-import random
-import re
 import tempfile
 import threading
 import time
 import traceback
-import itertools
-import json
-import shlex
 import uuid
-from decimal import Decimal, ROUND_UP
-from typing import List, Optional, Dict, Union, Set, Iterable, ContextManager, Any, IO, AnyStr, Callable, Literal
-from datetime import datetime, timezone
-from textwrap import dedent
-from functools import cached_property, wraps, lru_cache, partial
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
-from dataclasses import dataclass
-from pathlib import Path
-from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import packaging.version
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import ROUND_UP, Decimal
+from functools import cached_property, lru_cache, partial, wraps
+from pathlib import Path
+from textwrap import dedent
+from typing import IO, Any, AnyStr, Callable, ContextManager, Dict, Iterable, List, Literal, Optional, Set, Union
 
-import yaml
+import packaging.version
 import requests
-from paramiko import SSHException
-from tenacity import RetryError
-from invoke.exceptions import UnexpectedExit, Failure
-from invoke.runners import Result
+import yaml
+from azure.core.exceptions import ResourceNotFoundError as AzureResourceNotFoundError
 from cassandra import ConsistencyLevel, DriverException
 from cassandra.auth import PlainTextAuthProvider
 from cassandra.cluster import Cluster as ClusterDriver
-from cassandra.cluster import NoHostAvailable, ConnectionShutdown, ControlConnectionQueryFallback
-from cassandra.policies import RetryPolicy
-from cassandra.policies import WhiteListRoundRobinPolicy, RackAwareRoundRobinPolicy, LoadBalancingPolicy
-from cassandra.query import SimpleStatement
-from argus.common.enums import ResourceState
-from argus.client.sct.types import LogLink
-from sdcm.node_exporter_setup import NodeExporterSetup
-from sdcm.db_log_reader import DbLogReader
-from sdcm.mgmt import AnyManagerCluster, ScyllaManagerError
-from sdcm.mgmt.common import get_manager_repo, get_manager_scylla_backend
-from sdcm.prometheus import start_metrics_server, PrometheusAlertManagerListener, AlertSilencer
-from sdcm.log import SDCMAdapter
-from sdcm.provision.common.configuration_script import ConfigurationScriptBuilder
-from sdcm.provision.common.utils import (
-    configure_vector_target_script,
-    disable_daily_apt_triggers,
-    disable_firewall as disable_firewall_script,
-)
-from sdcm.provision.scylla_yaml import ScyllaYamlNodeAttrBuilder
-from sdcm.provision.scylla_yaml.certificate_builder import ScyllaYamlCertificateAttrBuilder
-from sdcm.provision.scylla_yaml.cluster_builder import ScyllaYamlClusterAttrBuilder
-from sdcm.provision.scylla_yaml.scylla_yaml import ScyllaYaml
-from sdcm.provision.helpers.certificate import (
-    install_client_certificate,
-    install_encryption_at_rest_files,
-    create_certificate,
-    export_pem_cert_to_pkcs12_keystore,
-    CA_CERT_FILE,
-    CA_KEY_FILE,
-    JKS_TRUSTSTORE_FILE,
-    TLSAssets,
-)
-from sdcm.provision.network_configuration import (
-    NetworkInterfaceNotFound,
-    ScyllaNetworkConfiguration,
-    network_interfaces_count,
-)
-from sdcm.remote import (
-    RemoteCmdRunnerBase,
-    LOCALRUNNER,
-    NETWORK_EXCEPTIONS,
-    shell_script_cmd,
-    RetryableNetworkException,
-)
-from sdcm.remote.agent_cmd_runner import AgentCmdRunner
-from sdcm.remote.libssh2_client import UnexpectedExit as Libssh2_UnexpectedExit
-from sdcm.remote.remote_long_running import run_long_running_cmd
-from sdcm.remote.remote_file import remote_file, yaml_file_to_dict, dict_to_yaml_file
-from sdcm import wait, mgmt
-from sdcm.sct_config import SCTConfiguration
-from sdcm.sct_config.config import backend_to_cloud
-from sdcm.utils.cloud_catalog.cost import InstanceRate, get_hourly_rate
-from sdcm.utils.cost_reporting import ON_DEMAND, SPOT, instance_cost_item, price_tags, report_cost_items
-from sdcm.utils.apt import apt_cmd
-from sdcm.utils.rpm import rpm_cmd
-from sdcm.sct_events.continuous_event import ContinuousEventsRegistry
-from sdcm.sct_events.system import AwsKmsEvent
-from sdcm.snitch_configuration import SnitchConfig
-from sdcm.utils import properties
-from sdcm.utils.adaptive_timeouts import Operations, adaptive_timeout, AdaptiveTimeoutStore
-from sdcm.utils.aws_kms import AwsKms
-from sdcm.utils.azure_utils import AzureService
-from sdcm.provision.azure.kms_provider import AzureKmsProvider
-from azure.core.exceptions import ResourceNotFoundError as AzureResourceNotFoundError
-from sdcm.utils.gcp_kms import GcpKms
-from sdcm.provision.gce.kms_provider import GcpKmsProvider
+from cassandra.cluster import ConnectionShutdown, ControlConnectionQueryFallback, NoHostAvailable
+from cassandra.concurrent import execute_concurrent
+from cassandra.policies import LoadBalancingPolicy, RackAwareRoundRobinPolicy, RetryPolicy, WhiteListRoundRobinPolicy
 from google.cloud.exceptions import GoogleCloudError
-from sdcm.utils.cql_utils import cql_quote_if_needed
-from sdcm.utils.grafana_api import (
-    DEFAULT_GRAFANA_TIMEOUT,
-    GRAFANA_ANNOTATIONS_API_PATH,
-    upload_dashboard,
-)
-from sdcm.utils.session import create_retry_session
-from sdcm.utils.benchmarks import ScyllaClusterBenchmarkManager
-from sdcm.utils.common import (
-    S3Storage,
-    ScyllaCQLSession,
-    PageFetcher,
-    get_data_dir_path,
-    verify_scylla_repo_file,
-    normalize_ipv6_url,
-    download_dir_from_cloud,
-    generate_random_string,
-    prepare_and_start_saslauthd_service,
-    raise_exception_in_thread,
-    get_sct_root_path,
-)
-from sdcm.utils.context_managers import DbNodeLogger
-from sdcm.utils.ci_tools import get_test_name
-from sdcm.utils.curl import curl_with_retry
-from sdcm.utils.database_query_utils import is_system_keyspace
-from sdcm.utils.distro import Distro
-from sdcm.utils.features import get_enabled_features, is_tablets_feature_enabled
-from sdcm.utils.install import InstallMode
-from sdcm.utils.issues import SkipPerIssues
-from sdcm.utils.docker_utils import ContainerManager, NotFound, docker_hub_login
-from sdcm.utils.health_checker import (
-    check_nodes_status,
-    check_node_status_in_gossip_and_nodetool_status,
-    check_schema_version,
-    check_nulls_in_peers,
-    check_schema_agreement_in_gossip_and_peers,
-    check_group0_tokenring_consistency,
-    CHECK_NODE_HEALTH_RETRIES,
-    CHECK_NODE_HEALTH_RETRY_DELAY,
-)
-from sdcm.utils.decorators import NoValue, retrying, log_run_info, optional_cached_property, optional_stage
-from sdcm.test_config import TestConfig
-from sdcm.utils.issues_by_keyword.find_known_issue import FindIssuePerBacktrace
-from sdcm.utils.sstable.sstable_utils import SstableUtils
-from sdcm.utils.version_utils import (
-    assume_version,
-    get_gemini_version,
-    get_systemd_version,
-    ComparableScyllaVersion,
-    SCYLLA_VERSION_RE,
-    is_enterprise,
-)
-from sdcm.utils.net import get_my_ip, to_inet_ntop_format
-from sdcm.utils.node import build_node_api_command
-from sdcm.utils.nvme_diagnostics import install_nvme_cli, collect_all_smart_logs, store_baseline_smart_logs
-from sdcm.wait import wait_for_log_lines
-from sdcm.sct_events import Severity
-from sdcm.sct_events.base import LogEvent, add_severity_limit_rules, max_severity
-from sdcm.sct_events.health import ClusterHealthValidatorEvent
-from sdcm.sct_events.system import TestFrameworkEvent, INSTANCE_STATUS_EVENTS_PATTERNS, InfoEvent
-from sdcm.sct_events.grafana import set_grafana_url
-from sdcm.sct_events.database import (
-    SYSTEM_ERROR_EVENTS_PATTERNS,
-    ScyllaHelpErrorEvent,
-    ScyllaYamlUpdateEvent,
-    SYSTEM_ERROR_EVENTS,
-)
-from sdcm.sct_events.nodetool import NodetoolEvent
-from sdcm.sct_events.decorators import raise_event_on_failure
-from sdcm.sct_events.filters import EventsSeverityChangerFilter
-from sdcm.utils.auto_ssh import AutoSshContainerMixin
-from sdcm.monitorstack.ui import AlternatorDashboard, GeminiDashboard
-from sdcm.logcollector import (
-    GrafanaScreenShot,
-    PrometheusSnapshots,
-    upload_archive_to_s3,
-    save_kallsyms_map,
-    collect_diagnostic_data,
-    ScyllaLogCollector,
-)
-from sdcm.utils.ldap import (
-    LDAP_SSH_TUNNEL_LOCAL_PORT,
-    LDAP_BASE_OBJECT,
-    LDAP_PASSWORD,
-    LDAP_USERS,
-    LDAP_PORT,
-    DEFAULT_PWD_SUFFIX,
-)
-from sdcm.utils.remote_logger import get_system_logging_thread
-from sdcm.utils.minicloud.endpoint import is_minicloud_active
-from sdcm.utils.minicloud.preflight import scylla_reserve_memory
-from sdcm.utils.scylla_args import ScyllaArgParser
-from sdcm.utils.file import File
-from sdcm.utils import cdc
-from sdcm.utils.raft import get_raft_mode
-from sdcm.utils.sct_agent_installer import reconfigure_agent_script, DEFAULT_AGENT_CERTS_DIR
-from sdcm.coredump import CoredumpExportSystemdThread
-from sdcm.keystore import KeyStore
-from sdcm.paths import (
-    SCYLLA_YAML_PATH,
-    SCYLLA_PROPERTIES_PATH,
-    SCYLLA_MANAGER_YAML_PATH,
-    SCYLLA_MANAGER_AGENT_YAML_PATH,
-    SCYLLA_MANAGER_TLS_CERT_FILE,
-    SCYLLA_MANAGER_TLS_KEY_FILE,
-)
-from sdcm.sct_provision.aws.user_data import ScyllaUserDataBuilder
+from invoke.exceptions import Failure, UnexpectedExit
+from invoke.runners import Result
+from paramiko import SSHException
+from tenacity import RetryError
 
+from argus.client.sct.types import LogLink
+from argus.common.enums import ResourceState
+from sdcm import mgmt, wait
+from sdcm.coredump import CoredumpExportSystemdThread
+from sdcm.db_log_reader import DbLogReader
 from sdcm.exceptions import (
     FirewallNotDisabled,
     KillNemesis,
@@ -237,11 +73,190 @@ from sdcm.exceptions import (
     SstablesNotFound,
     WaitForTimeoutError,
 )
-from sdcm.utils.replication_strategy_utils import ReplicationStrategy, DataCenterTopologyRfControl
+from sdcm.keystore import KeyStore
+from sdcm.log import SDCMAdapter
+from sdcm.logcollector import (
+    GrafanaScreenShot,
+    LoaderLogCollector,
+    MonitorLogCollector,
+    PrometheusSnapshots,
+    ScyllaLogCollector,
+    collect_diagnostic_data,
+    save_kallsyms_map,
+    upload_archive_to_s3,
+)
+from sdcm.mgmt import AnyManagerCluster, ScyllaManagerError
+from sdcm.mgmt.common import get_manager_repo, get_manager_scylla_backend
+from sdcm.node_exporter_setup import NODE_EXPORTER_DEFAULT_PORT, NodeExporterSetup
+from sdcm.paths import (
+    SCYLLA_MANAGER_AGENT_YAML_PATH,
+    SCYLLA_MANAGER_TLS_CERT_FILE,
+    SCYLLA_MANAGER_TLS_KEY_FILE,
+    SCYLLA_MANAGER_YAML_PATH,
+    SCYLLA_PROPERTIES_PATH,
+    SCYLLA_YAML_PATH,
+)
+from sdcm.prometheus import AlertSilencer, PrometheusAlertManagerListener, start_metrics_server
+from sdcm.provision.azure.kms_provider import AzureKmsProvider
+from sdcm.provision.common.configuration_script import ConfigurationScriptBuilder
+from sdcm.provision.common.utils import (
+    CVE_2026_98432_NFT_TABLE,
+    configure_vector_target_script,
+    disable_daily_apt_triggers,
+)
+from sdcm.provision.common.utils import (
+    disable_firewall as disable_firewall_script,
+)
+from sdcm.provision.gce.kms_provider import GcpKmsProvider
+from sdcm.provision.helpers.certificate import (
+    CA_CERT_FILE,
+    CA_KEY_FILE,
+    JKS_TRUSTSTORE_FILE,
+    TLSAssets,
+    create_certificate,
+    export_pem_cert_to_pkcs12_keystore,
+    install_client_certificate,
+    install_encryption_at_rest_files,
+)
+from sdcm.provision.network_configuration import (
+    ScyllaNetworkConfiguration,
+    network_interfaces_count,
+)
+from sdcm.provision.scylla_yaml import ScyllaYamlNodeAttrBuilder
+from sdcm.provision.scylla_yaml.certificate_builder import ScyllaYamlCertificateAttrBuilder
+from sdcm.provision.scylla_yaml.cluster_builder import ScyllaYamlClusterAttrBuilder
+from sdcm.provision.scylla_yaml.scylla_yaml import ScyllaYaml
+from sdcm.remote import (
+    LOCALRUNNER,
+    NETWORK_EXCEPTIONS,
+    RemoteCmdRunnerBase,
+    RetryableNetworkException,
+    shell_script_cmd,
+)
+from sdcm.remote.agent_cmd_runner import AgentCmdRunner
+from sdcm.remote.libssh2_client import UnexpectedExit as Libssh2_UnexpectedExit
+from sdcm.remote.remote_file import dict_to_yaml_file, remote_file, yaml_file_to_dict
+from sdcm.remote.remote_long_running import run_long_running_cmd
+from sdcm.sct_config import SCTConfiguration
+from sdcm.sct_config.config import backend_to_cloud
+from sdcm.sct_events import Severity
+from sdcm.sct_events.base import LogEvent, add_severity_limit_rules, max_severity
+from sdcm.sct_events.continuous_event import ContinuousEventsRegistry
+from sdcm.sct_events.database import (
+    SYSTEM_ERROR_EVENTS,
+    SYSTEM_ERROR_EVENTS_PATTERNS,
+    ScyllaHelpErrorEvent,
+    ScyllaYamlUpdateEvent,
+    get_system_error_events_patterns,
+)
+from sdcm.sct_events.decorators import raise_event_on_failure
+from sdcm.sct_events.filters import EventsSeverityChangerFilter
+from sdcm.sct_events.grafana import set_grafana_url
+from sdcm.sct_events.health import ClusterHealthValidatorEvent
+from sdcm.sct_events.nodetool import NodetoolEvent
+from sdcm.sct_events.system import (
+    INSTANCE_STATUS_EVENTS_PATTERNS,
+    AwsKmsEvent,
+    InfoEvent,
+    SpotTerminationEvent,
+    TestFrameworkEvent,
+)
+from sdcm.sct_provision.aws.user_data import ScyllaUserDataBuilder
+from sdcm.snitch_configuration import SnitchConfig
+from sdcm.test_config import TestConfig
+from sdcm.utils import cdc, properties
+from sdcm.utils.adaptive_timeouts import AdaptiveTimeoutStore, Operations, adaptive_timeout
+from sdcm.utils.apt import apt_cmd, apt_lock_wait
+from sdcm.utils.auto_ssh import AutoSshContainerMixin
+from sdcm.utils.aws_kms import AwsKms
+from sdcm.utils.azure_utils import AzureService
+from sdcm.utils.benchmarks import ScyllaClusterBenchmarkManager
+from sdcm.utils.ci_tools import get_test_name
+from sdcm.utils.cloud_catalog.cost import InstanceRate, get_hourly_rate
+from sdcm.utils.common import (
+    PageFetcher,
+    S3Storage,
+    ScyllaCQLSession,
+    download_dir_from_cloud,
+    generate_random_string,
+    get_data_dir_path,
+    get_sct_root_path,
+    normalize_ipv6_url,
+    prepare_and_start_saslauthd_service,
+    raise_exception_in_thread,
+    verify_scylla_repo_file,
+)
+from sdcm.utils.context_managers import DbNodeLogger
+from sdcm.utils.cost_reporting import ON_DEMAND, SPOT, instance_cost_item, price_tags, report_cost_items
+from sdcm.utils.cql_utils import cql_quote_if_needed
+from sdcm.utils.curl import curl_with_retry
+from sdcm.utils.database_query_utils import is_system_keyspace
+from sdcm.utils.decorators import NoValue, log_run_info, optional_cached_property, optional_stage, retrying
+from sdcm.utils.distro import Distro
+from sdcm.utils.docker_utils import ContainerManager, NotFound, docker_hub_login
+from sdcm.utils.features import get_enabled_features, is_tablets_feature_enabled
+from sdcm.utils.file import File
+from sdcm.utils.gcp_kms import GcpKms
+from sdcm.utils.grafana_api import (
+    DEFAULT_GRAFANA_TIMEOUT,
+    GRAFANA_ANNOTATIONS_API_PATH,
+    upload_dashboard,
+)
+from sdcm.utils.health_checker import (
+    CHECK_NODE_HEALTH_MAX_RETRY_DELAY,
+    CHECK_NODE_HEALTH_RETRIES,
+    check_group0_tokenring_consistency,
+    check_node_status_in_gossip_and_nodetool_status,
+    check_nodes_status,
+    check_nulls_in_peers,
+    check_schema_agreement_in_gossip_and_peers,
+    check_schema_version,
+)
+from sdcm.utils.install import InstallMode
+from sdcm.utils.ldap import (
+    DEFAULT_PWD_SUFFIX,
+    LDAP_BASE_OBJECT,
+    LDAP_PASSWORD,
+    LDAP_PORT,
+    LDAP_SSH_TUNNEL_LOCAL_PORT,
+    LDAP_USERS,
+)
+from sdcm.utils.minicloud.endpoint import MINICLOUD_GUEST_CA_URL, is_minicloud_active
+from sdcm.utils.minicloud.io_properties import override_content
+from sdcm.utils.minicloud.preflight import scylla_reserve_memory
+from sdcm.utils.net import get_my_ip, to_inet_ntop_format
+from sdcm.utils.node import build_node_api_command
+from sdcm.utils.nvme_diagnostics import collect_all_smart_logs, install_nvme_cli, store_baseline_smart_logs
+from sdcm.utils.object_storage import backup_bucket_region, object_storage_endpoints
+from sdcm.utils.raft import get_raft_mode
+from sdcm.utils.remote_logger import get_system_logging_thread
+from sdcm.utils.replication_strategy_utils import DataCenterTopologyRfControl, ReplicationStrategy
+from sdcm.utils.rpm import rpm_cmd
+from sdcm.utils.sct_agent_installer import DEFAULT_AGENT_CERTS_DIR, reconfigure_agent_script
+from sdcm.utils.scylla_args import ScyllaArgParser
+from sdcm.utils.session import create_retry_session
+from sdcm.utils.sstable.sstable_utils import SstableUtils
+from sdcm.utils.version_utils import (
+    SCYLLA_VERSION_RE,
+    ComparableScyllaVersion,
+    assume_version,
+    get_gemini_version,
+    get_systemd_version,
+    is_enterprise,
+)
+from sdcm.wait import exponential_backoff_delay, wait_for_log_lines
 
 # Test duration (min). Parameter used to keep instances produced by tests that
 # are supposed to run longer than 24 hours from being killed
 SCYLLA_DIR = "/var/lib/scylla"
+
+# Key files Releng publishes next to the repos (scylla-pkg create_repo.py and the RPM .repo files
+# use the same URLs). fetch_apt_keys() tries these before any public keyserver.
+# Not mapped: downloads/gpg/scylladb-2024.gpg (491C93B9DE7496A7) is a stale copy that expired 2026-01-31.
+SCYLLA_APT_KEY_URLS = {
+    "A43E06657BAC99E3": "https://downloads.scylladb.com/downloads/gpg/scylladb-2024-rsa.gpg",
+    "C503C686B007F39E": "https://downloads.scylladb.com/downloads/gpg/scylladb-2026-rsa.gpg",
+}
 
 DB_LOG_PATTERN_RESHARDING_START = "(?i)database - Resharding"
 DB_LOG_PATTERN_RESHARDING_FINISH = "(?i)storage_service - Restarting a node in NORMAL"
@@ -260,6 +275,16 @@ BACKTRACE_SERVICE_COOLDOWN_SEC: int = 15 * MINUTE_IN_SEC
 # the wait is already over, so what it delays is the caller's own failure handling.
 DB_UP_DIAGNOSTICS_BUDGET: int = 90
 
+# How long and how often `configure_remote_logging()` checks that vector.service is active.
+# A unit that crashes right after start is `active` for a moment, so the check repeats after the settle time.
+VECTOR_ACTIVE_TIMEOUT: int = 30
+VECTOR_ACTIVE_CHECK_STEP: int = 5
+VECTOR_SETTLE_TIME: int = 5
+# Timeouts for the remote commands of that check, so a hung command cannot block the node setup.
+# A restart waits up to 90s for vector to stop (TimeoutStopSec), so it gets a longer timeout.
+VECTOR_COMMAND_TIMEOUT: int = 30
+VECTOR_RESTART_TIMEOUT: int = 180
+
 # Dumps of the live netfilter rules, in the order they are collected. iptables-save covers the
 # nft backend the iptables wrappers use as well, `nft list ruleset` only adds the rules written
 # natively, which the wrappers do not show.
@@ -267,6 +292,89 @@ FIREWALL_RULE_DUMP_COMMANDS = ("iptables-save", "ip6tables-save", "nft list rule
 
 # how `ss` prints a listener bound to every address of the node, per address family
 CQL_WILDCARD_ADDRESSES = frozenset({"0.0.0.0", "*", "::"})
+
+# Tools the monitoring stack's scripts need on the monitor host, installed only when missing
+MONITOR_PREREQ_PACKAGES = ("curl", "unzip", "python3", "python3-pip")
+
+# Prints what the monitor host lacks: package names from MONITOR_PREREQ_PACKAGES, `python-libs` when the
+# scylla-monitoring scripts can't import their modules, `docker-group` when only root can use Docker and
+# `docker` when Docker doesn't work at all
+MONITOR_PREREQS_PROBE = """
+    for tool in curl unzip python3; do command -v $tool > /dev/null || echo $tool; done
+    if ! python3 -c "import yaml, psutil" 2> /dev/null; then
+        echo python-libs
+        command -v pip3 > /dev/null || echo python3-pip
+    fi
+    if ! docker info > /dev/null 2>&1; then
+        if sudo -n docker info > /dev/null 2>&1; then echo docker-group; else echo docker; fi
+    fi
+"""
+
+# Oldest Docker Engine SCT accepts on loaders and monitors, whatever its packaging (docker-ce, moby-engine,
+# docker.io). 20.10 is the oldest line still shipped by the supported distros.
+DOCKER_MIN_VERSION = (20, 10)
+DOCKER_UNUSABLE = (
+    "Docker is not running, or the SSH user can't use it, and SCT doesn't install or change Docker on this host: "
+    "install and start Docker, and add the user to the `docker` group"
+)
+
+MONITOR_PYTHON_LIBS_INSTALL_SCRIPT = """
+    # PEP 668 distros refuse system-wide pip installs unless asked to
+    if pip3 install --help | grep -q break-system-packages; then
+        PIP_ARGS=--break-system-packages
+    fi
+    pip3 install $PIP_ARGS pyyaml psutil
+"""
+
+DOCKER_INSTALL_SCRIPT = f"""
+    install_docker() {{
+        local max_retries=3
+        local attempt=0
+        while [ $attempt -lt $max_retries ]; do
+            echo "Installing Docker (attempt $((attempt+1))/$max_retries)..."
+            {curl_with_retry("https://get.docker.com", follow_redirects=True, fail_early=True, output="get-docker.sh")} && bash get-docker.sh && return 0
+            attempt=$((attempt+1))
+            echo "Docker installation failed, retrying in 10 seconds..."
+            sleep 10
+        done
+        # Fallback for Rocky Linux: use CentOS repo (Rocky repo has no packages)
+        # See: https://github.com/docker/docker-install/pull/557
+        if . /etc/os-release && [ "$ID" = "rocky" ]; then
+            echo "Falling back to CentOS Docker repo for Rocky Linux..."
+            {curl_with_retry("https://download.docker.com/linux/centos/docker-ce.repo", follow_redirects=True, fail_early=True, output="/etc/yum.repos.d/docker-ce.repo")}
+            dnf install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin && return 0
+        fi
+        echo "Docker installation failed after $max_retries attempts."
+        exit 1
+    }}
+    # get.docker.com runs apt-get update, which fails at once while another apt holds the lists lock
+    {apt_lock_wait(lock_timeout=600)}
+    install_docker
+    systemctl start docker
+"""
+
+# Prints where Docker keeps image layers. With the containerd image store (the default since Docker 29, and Fedora's
+# moby-engine) that is containerd's root, not DockerRootDir.
+DOCKER_IMAGE_STORE_PROBE = """
+    if docker info --format "{{json .DriverStatus}}" | grep -q io.containerd.snapshotter; then
+        echo /var/lib/containerd
+    else
+        docker info --format "{{.DockerRootDir}}"
+    fi
+"""
+
+# Ports the monitoring stack takes on the monitor host: SCT starts it on the host network (start-all.sh -l)
+MONITORING_STACK_PORTS = {
+    3000: "Grafana",
+    8081: "Grafana renderer",
+    9090: "Prometheus",
+    9093: "Alertmanager",
+    9094: "Alertmanager gossip",
+    3100: "Loki",
+    9095: "Loki gRPC",
+    9080: "Promtail",
+    1514: "Promtail syslog",
+}
 
 LOGGER = logging.getLogger(__name__)
 
@@ -408,6 +516,7 @@ def terminate_on_failure(func):
 
     If initialization raises, the node's parent_cluster.terminate_node() is called
     (which collects logs and destroys the cloud instance) before re-raising.
+    The console output is saved first: when SSH never came up, it is the only node-side log.
     scylla_shards=0 is passed to avoid SSH calls on a node that never completed init.
     """
 
@@ -422,6 +531,7 @@ def terminate_on_failure(func):
                 self.log.error(
                     "Failed to initialize node %s, collecting logs and terminating", self.name, exc_info=True
                 )
+                self.save_console_output()
                 try:
                     self.parent_cluster.terminate_node(self, scylla_shards=0)
                 except Exception:  # noqa: BLE001
@@ -432,6 +542,8 @@ def terminate_on_failure(func):
 
 
 class BaseNode(AutoSshContainerMixin):
+    # set by report_spot_termination(); a class default so nodes built without __init__ have it too
+    spot_reclaimed = False
     CQL_PORT = 9042
     CQL_SSL_PORT = 9142
     MANAGER_AGENT_PORT = 10001
@@ -457,6 +569,10 @@ class BaseNode(AutoSshContainerMixin):
     journal_since: str | None = None
     # A host that outlives the run (bare metal) keeps one journal for every run on it
     journal_outlives_run: bool = False
+    # Where the host's node_exporter serves, set by NodeExporterSetup.install on loaders and monitors
+    node_exporter_port: int = NODE_EXPORTER_DEFAULT_PORT
+    # a host shared with other jobs keeps its apt-daily timers and unattended-upgrades
+    keeps_daily_apt_triggers: bool = False
 
     GOSSIP_STATUSES_FILTER_OUT = [
         "LEFT",  # in case the node was decommissioned
@@ -553,6 +669,11 @@ class BaseNode(AutoSshContainerMixin):
         When `remoter` is ready but cluster is not configured yet, `nodetool status` (and other Scylla commands) cannot be run.
         Wait when it became available.
         """
+        # A reclaimed node is gone: each command would wait out its SSH timeout (40 minutes of diagnostics in SCT-707)
+        if self.spot_reclaimed:
+            self.log.warning("Spot instance was reclaimed, skipping Scylla commands")
+            return False
+
         # During first cluster remoter is not available and may cause to failure
         if not self.remoter:
             self.log.warning("Remoter is not available")
@@ -604,15 +725,25 @@ class BaseNode(AutoSshContainerMixin):
             LOGGER.debug("Node rack name: %s", self._node_rack)
         return self._node_rack
 
+    def cache_dc_and_rack_names(self, dc_name: str | None, rack_name: str | None) -> None:
+        """Keep the names that `nodetool status` of another node reported for this node.
+
+        `datacenter` and `node_rack` return a kept name without running `nodetool status` on this node.
+        A name that the node already has is not replaced.
+
+        Args:
+            dc_name: the datacenter name of this node, or None when it is not known.
+            rack_name: the rack name of this node, or None when it is not known.
+        """
+        self._datacenter_name = self._datacenter_name or dc_name
+        self._node_rack = self._node_rack or rack_name
+
     @property
     def network_interfaces(self):
         raise NotImplementedError()
 
     def do_default_installations(self):
-        """
-        Install default packages for all types of nodes
-        """
-
+        """Install default packages for all types of nodes"""
         # TODO: consider moving this to cloud-init, since it's has nothing todo with scylla
         self.install_package("rsync")
 
@@ -625,13 +756,16 @@ class BaseNode(AutoSshContainerMixin):
         self.resolve_ip_addresses()
         self.log = SDCMAdapter(self.log, extra={"prefix": str(self)})
         if self.ssh_login_info:
-            self.ssh_login_info["hostname"] = self.external_address
+            self.ssh_login_info.update(self._ssh_address())
 
             self.remoter = RemoteCmdRunnerBase.create_remoter(**self.ssh_login_info)
 
             # Start task threads after ssh is up, otherwise the dense ssh attempts from task
             # threads will make SCT builder to be blocked by sshguard of gce instance.
             self.wait_ssh_up(verbose=True)
+            # A reclaim during the rest of the setup (cloud-init can take minutes) must be reported too,
+            # or SCT-707 cannot tell it from a real setup failure.
+            self.start_spot_monitoring_if_needed()
             self.wait_for_cloud_init()
 
             self._reconfigure_agent(self.remoter)
@@ -673,6 +807,24 @@ class BaseNode(AutoSshContainerMixin):
         self._start_kernel_panic_checker()
 
     def _create_kernel_panic_checker(self):
+        return None
+
+    def save_console_output(self) -> None:
+        """Save the cloud console output to `console_output.log` in the node logdir, without SSH.
+
+        The kernel panic checker saves it, but it starts only after init has passed the SSH wait.
+        """
+        if self.kernel_panic_checker:
+            return
+        try:
+            if checker := self._create_kernel_panic_checker():
+                checker.stop()  # stop() of a checker never started fetches and saves the console once
+        except Exception:  # noqa: BLE001
+            self.log.warning("Failed to save the console output", exc_info=True)
+
+    @property
+    def aws_ssm_runner(self):
+        """No SSM outside AWS: the log collector falls back to it when SSH is down."""
         return None
 
     def _start_kernel_panic_checker(self):
@@ -824,7 +976,7 @@ class BaseNode(AutoSshContainerMixin):
         if agent_enabled and agent_api_key:
             agent_hostname = (
                 self.public_ip_address or self.external_address
-                if self.test_config.IP_SSH_CONNECTIONS == "public"
+                if self.ip_ssh_connections == "public"
                 else self.private_ip_address
             )
             agent_tls = agent_config.get("tls")
@@ -851,7 +1003,7 @@ class BaseNode(AutoSshContainerMixin):
         self.log.debug(self.remoter.ssh_debug_cmd())
 
     def _init_port_mapping(self):
-        if self.test_config.IP_SSH_CONNECTIONS == "public":
+        if self.ip_ssh_connections == "public":
             tunnels = []  # (container name, runner port, node port)
             if self.test_config.SYSLOGNG_ADDRESS:
                 tunnels.append(
@@ -972,6 +1124,8 @@ class BaseNode(AutoSshContainerMixin):
             for kms_host_name, kms_host_data in append_scylla_yaml.get("kms_hosts", {}).items():
                 if kms_host_data["aws_region"] == "auto":
                     append_scylla_yaml["kms_hosts"][kms_host_name]["aws_region"] = self.vm_region
+            if append_scylla_yaml.get("object_storage_endpoints"):
+                append_scylla_yaml["object_storage_endpoints"] = object_storage_endpoints(self.parent_cluster.params)
             scylla_yml.update(append_scylla_yaml)
         if self.parent_cluster.node_type == "oracle-db":
             scylla_yml.experimental_features = []  # Oracle Scylla does not use experimental features
@@ -983,10 +1137,11 @@ class BaseNode(AutoSshContainerMixin):
         self.__dict__.pop("cql_address", None)
         self.__dict__.pop("public_dns_name", None)
         self.__dict__.pop("private_dns_name", None)
-        if self.ssh_login_info["hostname"] == self.external_address:
+        ssh_address = self._ssh_address()
+        if all(self.ssh_login_info.get(key) == value for key, value in ssh_address.items()):
             return
 
-        self.ssh_login_info["hostname"] = self.external_address
+        self.ssh_login_info.update(ssh_address)
         self.remoter.stop()
         self._init_remoter(self.ssh_login_info)
         self._init_port_mapping()
@@ -1459,22 +1614,18 @@ class BaseNode(AutoSshContainerMixin):
     def get_all_ip_addresses(self):
         ips = [ip for ip in (self.private_ip_address, self.public_ip_address, self.ipv6_ip_address) if ip]
         if self.scylla_network_configuration:
-            for address_getter in (
-                lambda: self.scylla_network_configuration.rpc_address,
-                lambda: self.scylla_network_configuration.broadcast_rpc_address,
-            ):
-                try:
-                    extra_address = address_getter()
-                except NetworkInterfaceNotFound, AttributeError:
-                    continue
-                if not extra_address or extra_address == ScyllaNetworkConfiguration.LISTEN_ALL:
-                    continue
-                try:
-                    ipaddress.ip_address(extra_address)
-                except ValueError:
-                    continue
-                if extra_address not in ips:
-                    ips.append(extra_address)
+            # NOTE: Scylla may advertise an address of any NIC ('broadcast_address' and 'broadcast_rpc_address'
+            #       on a secondary NIC in split-network setups), and with 'use_dns_names' the configuration gives
+            #       DNS names instead of IPs for some of them. So take the IPs of every NIC of the node instead.
+            for interface in self.scylla_network_configuration.network_interfaces:
+                for ip in (
+                    interface.ipv4_public_address,
+                    *interface.ipv4_private_addresses,
+                    interface.ipv6_private_address,
+                    *interface.ipv6_public_addresses,
+                ):
+                    if ip and (ip := to_inet_ntop_format(ip)) not in ips:
+                        ips.append(ip)
         return ips
 
     def invalidate_ip_address_cache(self) -> None:
@@ -1571,12 +1722,12 @@ class BaseNode(AutoSshContainerMixin):
         if self.scylla_network_configuration:
             address = (
                 self.scylla_network_configuration.test_communication
-                if self.test_config.IP_SSH_CONNECTIONS == "public"
+                if self.ip_ssh_connections == "public"
                 else self.scylla_network_configuration.broadcast_rpc_address
             )
             self.log.debug("cql_address is: %s", address)
             return address
-        if self.test_config.IP_SSH_CONNECTIONS == "public":
+        if self.ip_ssh_connections == "public":
             return self.external_address
         with self.remote_scylla_yaml() as scylla_yaml:
             cql_address = scylla_yaml.broadcast_rpc_address if scylla_yaml.broadcast_rpc_address else self.ip_address
@@ -1594,10 +1745,23 @@ class BaseNode(AutoSshContainerMixin):
         else:
             return self.private_ip_address
 
+    def _ssh_address(self) -> dict:
+        """Where the runner opens SSH to: `ssh_login_info` keys to set, `hostname` at least."""
+        return {"hostname": self.external_address}
+
+    @property
+    def ip_ssh_connections(self) -> str:
+        """How the runner reaches this node: its cluster's own setting, else the run's `ip_ssh_connections`.
+
+        A run can mix nodes the runner reaches directly (lab hosts next to a runner in the lab) with nodes it reaches
+        over public addresses and reverse SSH tunnels (a DB node in a cloud).
+        """
+        return self.parent_cluster.ip_ssh_connections or self.test_config.IP_SSH_CONNECTIONS
+
     @property
     def external_address(self):
         """
-        the communication address for usage between the test and the nodes
+        The communication address for usage between the test and the nodes
         :return:
         """
         if self.scylla_network_configuration:
@@ -1605,7 +1769,7 @@ class BaseNode(AutoSshContainerMixin):
             return self.scylla_network_configuration.test_communication
         if self.test_config.IP_SSH_CONNECTIONS == "ipv6":
             return self.ipv6_ip_address
-        elif self.test_config.IP_SSH_CONNECTIONS == "public" or self.test_config.INTRA_NODE_COMM_PUBLIC:
+        elif self.ip_ssh_connections == "public" or self.test_config.INTRA_NODE_COMM_PUBLIC:
             return self.public_ip_address
         else:
             return self.private_ip_address
@@ -1613,7 +1777,7 @@ class BaseNode(AutoSshContainerMixin):
     @property
     def grafana_address(self):
         """
-        the communication address for usage between the test and grafana server
+        The communication address for usage between the test and grafana server
         :return:
         """
         return self.external_address
@@ -1635,9 +1799,7 @@ class BaseNode(AutoSshContainerMixin):
 
     @property
     def instance_name(self) -> str:
-        """
-        Return name of the instance related to the node, when node is running in the cloud, or on the docker
-        """
+        """Return name of the instance related to the node, when node is running in the cloud, or on the docker"""
         return self.name
 
     @property
@@ -1663,6 +1825,15 @@ class BaseNode(AutoSshContainerMixin):
             target=self.spot_monitoring_thread, name="SpotMonitoringThread", daemon=True
         )
         self._spot_monitoring_thread.start()
+
+    def report_spot_termination(self, message):
+        """Mark the node as reclaimed, so teardown stops running commands on it, and publish the event."""
+        self.spot_reclaimed = True
+        SpotTerminationEvent(node=self, message=message).publish()
+
+    def start_spot_monitoring_if_needed(self):
+        if (self.is_spot or self.is_gce()) and self._spot_monitoring_thread is None:
+            self.start_spot_monitoring_thread()
 
     def start_journal_thread(self):
         logs_transport = self.parent_cluster.params.get("logs_transport")
@@ -1694,7 +1865,9 @@ class BaseNode(AutoSshContainerMixin):
             system_log=self.system_log,
             remoter=self.remoter,
             node_name=str(self.name),
-            system_event_patterns=SYSTEM_ERROR_EVENTS_PATTERNS,
+            system_event_patterns=get_system_error_events_patterns(
+                self.parent_cluster.params.get("topology_barrier_stall_events")
+            ),
             decoding_queue=self.test_config.DECODING_QUEUE,
             log_lines=self.parent_cluster.params.get("logs_transport") in ["syslog-ng", "vector"],
             backtrace_stall_decoding=self.parent_cluster.params.get("backtrace_stall_decoding"),
@@ -1799,9 +1972,7 @@ class BaseNode(AutoSshContainerMixin):
             pass
 
     def restart_binary_protocol(self, verify_up=True):
-        """
-        Restart the native transport.
-        """
+        """Restart the native transport."""
         # Disable cql interface, so all connections will be dropped, but the node will still function as replica
         self.run_nodetool(sub_cmd="disablebinary")
         # Bring cql interface back
@@ -1889,8 +2060,7 @@ class BaseNode(AutoSshContainerMixin):
     @log_run_info
     def start_task_threads(self):
         self.start_journal_thread()
-        if self.is_spot or self.is_gce():
-            self.start_spot_monitoring_thread()
+        self.start_spot_monitoring_if_needed()
         if self.node_type == "db":
             self.start_coredump_thread()
             self.start_db_log_reader_thread()
@@ -2001,13 +2171,19 @@ class BaseNode(AutoSshContainerMixin):
 
         ssh_timeout_multiplier = 3
         with adaptive_timeout(Operations.SSH_CONNECTIVITY, node=self, timeout=timeout, node_available=False):
-            wait.wait_for(
-                func=self.remoter.is_up,
-                step=10 * ssh_timeout_multiplier,
-                text=text,
-                timeout=timeout * ssh_timeout_multiplier,
-                throw_exc=True,
-            )
+            try:
+                wait.wait_for(
+                    func=self.remoter.is_up,
+                    step=10 * ssh_timeout_multiplier,
+                    text=text,
+                    timeout=timeout * ssh_timeout_multiplier,
+                    throw_exc=True,
+                )
+            except WaitForTimeoutError as exc:
+                reason = f"as {self.remoter.user}@{self.remoter.hostname}"
+                if (last_error := self.remoter.last_is_up_error) is not None:
+                    reason += f", last SSH error: {last_error!r}"
+                raise WaitForTimeoutError(f"{exc} ({reason})") from exc
 
     def is_port_used(self, port: int, service_name: str) -> bool:
         """Wait for the port to be used for the specified timeout. Returns True if used and False otherwise."""
@@ -2482,9 +2658,10 @@ class BaseNode(AutoSshContainerMixin):
                 event.build_id = obj["build_id"]
                 if decoded := self._decode_backtrace_via_service(event.build_id, event.raw_backtrace):
                     event.backtrace = decoded
-                    self._match_known_issue(event)
             except queue.Empty:
-                pass
+                # only a timed-out get() proves the queue is drained, empty() lags put() on a multiprocessing queue
+                if self.termination_event.is_set():
+                    break
             except Exception as details:  # noqa: BLE001
                 self.log.error("failed to decode backtrace %s", details)
                 if "is closed" in str(details):
@@ -2493,9 +2670,6 @@ class BaseNode(AutoSshContainerMixin):
                 if event:
                     event.ready_to_publish()
                     event.publish()
-
-            if self.termination_event.is_set() and self.test_config.DECODING_QUEUE.empty():
-                break
 
     def _decode_backtrace_via_service(self, build_id: Optional[str], raw_backtrace: str) -> Optional[str]:
         """Decode a backtrace with backtrace.scylladb.com, or return None to publish it undecoded.
@@ -2525,24 +2699,6 @@ class BaseNode(AutoSshContainerMixin):
             return None
         self.log.debug("Decoded backtrace via external service for build_id=%s", build_id)
         return decoded
-
-    def _match_known_issue(self, event) -> None:
-        """Look the decoded backtrace up in the known-issues map and adjust the event severity."""
-        issue_url = FindIssuePerBacktrace().find_issue(backtrace_type=event.type, decoded_backtrace=event.backtrace)
-        if not issue_url:
-            return
-
-        event.known_issue = issue_url
-        skip_per_issue = SkipPerIssues(issue_url, self.parent_cluster.params)
-
-        if not skip_per_issue.issues_opened():
-            if skip_per_issue.issues_labeled():
-                if event.severity.value > Severity.WARNING.value:
-                    event.severity = Severity.WARNING
-            elif event.severity.value < Severity.ERROR.value:
-                event.severity = Severity.ERROR
-
-        self.log.debug("Found issue for %s event: %s", event.event_id, event.known_issue)
 
     def get_scylla_build_id(self) -> Optional[str]:
         for scylla_executable in (
@@ -2615,13 +2771,9 @@ class BaseNode(AutoSshContainerMixin):
     def get_saslauthd_config(self):
         if self.test_config.LDAP_ADDRESS is None:
             return {}
-        ldap_server_ip = (
-            "127.0.0.1" if self.test_config.IP_SSH_CONNECTIONS == "public" else self.test_config.LDAP_ADDRESS[0]
-        )
+        ldap_server_ip = "127.0.0.1" if self.ip_ssh_connections == "public" else self.test_config.LDAP_ADDRESS[0]
         ldap_port = (
-            LDAP_SSH_TUNNEL_LOCAL_PORT
-            if self.test_config.IP_SSH_CONNECTIONS == "public"
-            else self.test_config.LDAP_ADDRESS[1]
+            LDAP_SSH_TUNNEL_LOCAL_PORT if self.ip_ssh_connections == "public" else self.test_config.LDAP_ADDRESS[1]
         )
         return {
             "ldap_servers": f"ldap://{ldap_server_ip}:{ldap_port}/",
@@ -2795,77 +2947,68 @@ class BaseNode(AutoSshContainerMixin):
         The temporary keyring avoids polluting the system keyring and ensures the correct
         format for APT to use.
 
-        Tries multiple HKP keyservers in order, and falls back to HTTPS if all HKP attempts fail.
+        Each key is tried from these sources in order, until one works:
+        1. the key file Releng publishes on downloads.scylladb.com (SCYLLA_APT_KEY_URLS), the host
+           the packages come from, so the setup does not depend on a public keyserver (SCT-871:
+           a Canonical outage took keyserver.ubuntu.com down, and no other keyserver had the keys);
+        2. HKP keyservers;
+        3. keyserver.ubuntu.com over HTTPS.
+        An HTTPS import counts only when the keyring then holds the requested key id, and only the
+        requested keys are exported, so a file that carries an extra key cannot add it to apt.
         Every gpg invocation is followed by `gpgconf --kill all` so its forked helper daemons
         (`dirmngr`/`gpg-agent`) do not outlive the call inside the persistent SSH session.
         """
         self.remoter.sudo("mkdir -m 0755 -p /etc/apt/keyrings")
         temp_keyring = f"/tmp/temp-{uuid.uuid4()}.gpg"
+        gpg_temp = f"gpg --homedir /tmp --no-default-keyring --keyring {temp_keyring}"
         # gpg forks dirmngr/gpg-agent, which then get stuck in the SSH session's systemd scope,
         # delaying session teardown and tripping SSH_CONNECTIVITY soft timeouts.
         kill_gpg_daemons = "gpgconf --homedir /tmp --kill all"
+        hkp_keyservers = ["hkp://keyserver.ubuntu.com:80", "hkp://keys.openpgp.org", "hkp://pgp.mit.edu"]
+        apt_keys = self.parent_cluster.params.get("scylla_apt_keys")
+
+        def https_import(url: str, apt_key: str) -> str:
+            curl_cmd = curl_with_retry(
+                f"'{url}'",
+                silent=True,
+                follow_redirects=True,
+                fail_early=True,
+                retry=3,
+                retry_max_time=60,
+                extra_flags="-S",
+            )
+            # --list-keys fails unless the file held the key we asked for
+            return shell_script_cmd(f"{curl_cmd} | {gpg_temp} --import && {gpg_temp} --list-keys {apt_key}")
+
         try:
-            # Import all keys into a temporary keyring
-            for apt_key in self.parent_cluster.params.get("scylla_apt_keys"):
-                # List of HKP keyservers to try in order
-                hkp_keyservers = [
-                    "hkp://keyserver.ubuntu.com:80",
-                    "hkp://keys.openpgp.org",
-                    "hkp://pgp.mit.edu",
+            for apt_key in apt_keys:
+                published_url = SCYLLA_APT_KEY_URLS.get(apt_key)
+                sources = [(published_url, https_import(published_url, apt_key))] if published_url else []
+                sources += [
+                    (
+                        keyserver,
+                        f"timeout 30 {gpg_temp} --keyserver {keyserver} --keyserver-options timeout=10 --recv-keys {apt_key}",
+                    )
+                    for keyserver in hkp_keyservers
                 ]
-
-                key_fetched = False
-
-                # Try each HKP keyserver
-                for keyserver in hkp_keyservers:
-                    result = self.remoter.sudo(
-                        f"timeout 30 gpg --homedir /tmp --no-default-keyring --keyring {temp_keyring} --keyserver {keyserver} --keyserver-options timeout=10 --recv-keys {apt_key}",
-                        retry=1,
-                        ignore_status=True,
-                        timeout=120,
-                    )
+                lookup_url = f"https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x{apt_key}&options=mr"
+                sources.append((lookup_url, https_import(lookup_url, apt_key)))
+                for source, cmd in sources:
+                    result = self.remoter.sudo(cmd, retry=1, ignore_status=True, timeout=120)
                     self.remoter.sudo(kill_gpg_daemons, ignore_status=True, verbose=False, timeout=60)
                     if result.ok:
-                        LOGGER.debug("Fetched GPG key %s from %s", apt_key, keyserver)
-                        key_fetched = True
+                        LOGGER.debug("Fetched GPG key %s from %s", apt_key, source)
                         break
-
-                # If all HKP keyservers failed, try HTTPS fallback
-                if not key_fetched:
-                    https_url = f"https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x{apt_key}&options=mr"
-                    curl_cmd = curl_with_retry(
-                        f"'{https_url}'",
-                        silent=True,
-                        follow_redirects=True,
-                        fail_early=True,
-                        retry=3,
-                        retry_max_time=60,
-                        extra_flags="-S",
-                    )
-                    result = self.remoter.sudo(
-                        shell_script_cmd(
-                            f"{curl_cmd} | gpg --homedir /tmp --no-default-keyring --keyring {temp_keyring} --import"
-                        ),
-                        retry=1,
-                        ignore_status=True,
-                        timeout=120,
-                    )
-                    self.remoter.sudo(kill_gpg_daemons, ignore_status=True, verbose=False, timeout=60)
-                    if result.ok:
-                        LOGGER.debug("Fetched GPG key %s from HTTPS fallback", apt_key)
-                        key_fetched = True
-
-                # If all sources failed, raise an error
-                if not key_fetched:
+                else:
                     raise NodeSetupFailed(
                         node=self,
-                        error_msg=f"Failed to fetch GPG key {apt_key} from all keyservers and HTTPS fallback",
+                        error_msg=f"Failed to fetch GPG key {apt_key} from downloads.scylladb.com, the keyservers and the HTTPS fallback",
                     )
 
-            # Export all keys at once to the keyring file
+            # Export only the requested keys to the keyring file
             self.remoter.sudo(
                 shell_script_cmd(
-                    f"gpg --homedir /tmp --no-default-keyring --keyring {temp_keyring} --export --armor | gpg --dearmor > /etc/apt/keyrings/scylladb.gpg"
+                    f"{gpg_temp} --export --armor {' '.join(apt_keys)} | gpg --dearmor > /etc/apt/keyrings/scylladb.gpg"
                 ),
                 retry=3,
             )
@@ -2983,6 +3126,21 @@ class BaseNode(AutoSshContainerMixin):
             manager_agent_yaml["tls_key_file"] = tls_key_file
             manager_agent_yaml["prometheus"] = f":{self.parent_cluster.params.get('manager_prometheus_port')}"
 
+    def install_minicloud_ca(self) -> None:
+        """Trust the minicloud CA, which signs its HTTPS endpoints (S3 etc.).
+
+        Temporary until minicloud injects the CA itself.
+        """
+        if not is_minicloud_active(self.parent_cluster.params):
+            return
+
+        if self.distro.is_rhel_like:
+            ca_file, update_cmd = "/etc/pki/ca-trust/source/anchors/minicloud.crt", "update-ca-trust"
+        else:
+            ca_file, update_cmd = "/usr/local/share/ca-certificates/minicloud.crt", "update-ca-certificates"
+        self.remoter.sudo(f"curl -fsS -o {ca_file} {MINICLOUD_GUEST_CA_URL}")
+        self.remoter.sudo(update_cmd)
+
     def update_manager_agent_backup_config(
         self, region: Optional[str] = None, general_config: Optional[dict[str, str]] = None
     ) -> None:
@@ -2993,9 +3151,31 @@ class BaseNode(AutoSshContainerMixin):
         if general_config is provided.
         """
         backup_backend = self.parent_cluster.params.get("backup_bucket_backend")
+        cluster_backend = self.parent_cluster.params.get("cluster_backend")
         backup_backend_config = {}
         if backup_backend == "s3":
-            if region and region != self.region:
+            # OCI is compatible with S3, so we use the S3 backend for OCI
+            # but requires different endpoint and region configuration, as well as access keys.
+            # object_storage_endpoints is a list of endpoints, we take the first one
+            oci_endpoints = object_storage_endpoints(self.parent_cluster.params)
+            if cluster_backend == "oci" and not oci_endpoints:
+                self.log.warning(
+                    "No object_storage_endpoints in append_scylla_yaml; "
+                    "manager agent s3 backend is left unconfigured for OCI, backup will not work"
+                )
+            elif cluster_backend == "oci":
+                backup_backend_config["endpoint"] = oci_endpoints[0]["name"]
+                backup_backend_config["region"] = oci_endpoints[0]["aws_region"]
+                backup_backend_config["access_key_id"] = self.test_config.backup_oci_credentials["access_key_id"]
+                backup_backend_config["secret_access_key"] = self.test_config.backup_oci_credentials[
+                    "secret_access_key"
+                ]
+                # forces path-style addressing, e.g.endpoint/bucket instead of bucket.endpoint
+                # OCI is a subcase of AWS, but it's URLs are created different
+                # AWS -> us-east-1.aws.com vs OCI -> oci.com/us-phoenix-1
+                # See https://scylladb.atlassian.net/browse/CLOUD-4499
+                backup_backend_config["provider"] = "Other"
+            elif region and region != self.region:
                 backup_backend_config["region"] = region
         elif backup_backend == "gcs":
             backup_backend_config["endpoint"] = "https://storage.googleapis.com"
@@ -3043,9 +3223,7 @@ class BaseNode(AutoSshContainerMixin):
             self.remoter.sudo(cmd, ignore_status=True)
 
     def clean_scylla(self):
-        """
-        Uninstall scylla
-        """
+        """Uninstall scylla"""
         self.stop_scylla_server(verify_down=False, ignore_status=True)
         if self.distro.is_rhel_like:
             self.remoter.sudo("yum remove -y scylla\\*")
@@ -3142,9 +3320,7 @@ class BaseNode(AutoSshContainerMixin):
             self.install_package(package_name="scylla-node-exporter", ignore_status=True)
 
     def offline_install_scylla(self, unified_package, nonroot):
-        """
-        Offline install scylla by unified package.
-        """
+        """Offline install scylla by unified package."""
         # Validate architecture match between unified package and node
         node_arch = self.remoter.run("uname -m", verbose=False).stdout.strip()
         pkg_url_lower = unified_package.lower()
@@ -3363,7 +3539,6 @@ class BaseNode(AutoSshContainerMixin):
         Returns:
             True if DNS resolution succeeds within the timeout, False otherwise.
         """
-
         try:
             wait.wait_for(
                 lambda: _dns_resolves(self, dns_host),
@@ -3422,7 +3597,6 @@ class BaseNode(AutoSshContainerMixin):
             Failure, UnexpectedExit, Libssh2_UnexpectedExit: If the command fails
                 with a non-DNS error or after exhausting retries.
         """
-
         remoter = self.remoter
         assert remoter is not None
         try:
@@ -3438,13 +3612,26 @@ class BaseNode(AutoSshContainerMixin):
                 raise _ScyllaSetupDnsRetryError(exc) from exc
             raise _ScyllaSetupNonRetryableError(exc) from exc
 
+    def _append_minicloud_no_io_setup(self, args: str) -> str:
+        """Add --no-io-setup on minicloud: iotune on an emulated disk measures the host page cache."""
+        if not is_minicloud_active(self.parent_cluster.params):
+            return args
+
+        if any(token.split("=", 1)[0] in ("--io-setup", "--no-io-setup") for token in args.split()):
+            return args
+
+        self.log.info("minicloud: scylla_setup without iotune (--no-io-setup)")
+        return f"{args} --no-io-setup".strip()
+
     @log_run_info
     def scylla_setup(self, disks, devname: str):
         """
         TestConfig scylla
-        :param disks: list of disk names
+        :param disks: list of disk names, empty to leave /var/lib/scylla on the root filesystem (--no-raid-setup)
         """
-        extra_setup_args = self.parent_cluster.params.get("append_scylla_setup_args")
+        extra_setup_args = self._append_minicloud_no_io_setup(
+            self.parent_cluster.params.get("append_scylla_setup_args") or ""
+        )
         remoter = self.remoter
         assert remoter is not None
         result = remoter.run("sudo /usr/lib/scylla/scylla_setup --help")
@@ -3453,16 +3640,17 @@ class BaseNode(AutoSshContainerMixin):
             extra_setup_args += " --swap-directory / "
         if self.parent_cluster.params.get("unified_package"):
             extra_setup_args += " --no-verify-package "
-        setup_cmd = "sudo /usr/lib/scylla/scylla_setup --nic {} --disks {} --setup-nic-and-disks {}".format(
-            devname, ",".join(disks), extra_setup_args
-        )
+        # scylla_setup_no_raid: without disks, /var/lib/scylla stays a directory on the root filesystem
+        disk_args = f"--disks {','.join(disks)} --setup-nic-and-disks" if disks else "--no-raid-setup"
+        setup_cmd = f"sudo /usr/lib/scylla/scylla_setup --nic {devname} {disk_args} {extra_setup_args}"
         try:
             self._run_scylla_setup_with_dns_retry(setup_cmd)
         except (_ScyllaSetupDnsRetryError, _ScyllaSetupNonRetryableError) as exc:
             raise exc.original_exception from exc
 
-        result = remoter.run("cat /proc/mounts")
-        assert " /var/lib/scylla " in result.stdout, "RAID setup failed, scylla directory isn't mounted correctly"
+        if disks:
+            result = remoter.run("cat /proc/mounts")
+            assert " /var/lib/scylla " in result.stdout, "RAID setup failed, scylla directory isn't mounted correctly"
         remoter.run("sudo sync")
         self.log.info("io.conf right after setup")
         remoter.run("sudo cat /etc/scylla.d/io.conf")
@@ -3614,7 +3802,7 @@ class BaseNode(AutoSshContainerMixin):
 
     def add_install_prefix(self, abs_path) -> Path:
         """
-        nonroot install included all files inside a install root directory,
+        Nonroot install included all files inside a install root directory,
         it's different with root install.
         """
         assert os.path.isabs(abs_path), f"abs_path ({abs_path}) should be an absolute path"
@@ -3820,9 +4008,7 @@ class BaseNode(AutoSshContainerMixin):
 
     # Default value of murmur3_partitioner_ignore_msb_bits parameter is 12
     def restart_node_with_resharding(self, murmur3_partitioner_ignore_msb_bits: int = 12) -> None:
-        """
-        Resharding is started during Scylla startup and Scylla initialization has to wait until resharding done
-        """
+        """Resharding is started during Scylla startup and Scylla initialization has to wait until resharding done"""
         self.stop_scylla()
         # Change murmur3_partitioner_ignore_msb_bits parameter to cause resharding.
         with self.remote_scylla_yaml() as scylla_yml:
@@ -3964,12 +4150,13 @@ class BaseNode(AutoSshContainerMixin):
 
             event.dont_publish()
 
+            delay = exponential_backoff_delay(retry_n, CHECK_NODE_HEALTH_MAX_RETRY_DELAY)
             LOGGER.debug(
                 "Wait for %d secs before next try to validate the health of the node `%s'",
-                CHECK_NODE_HEALTH_RETRY_DELAY,
+                delay,
                 self.name,
             )
-            time.sleep(CHECK_NODE_HEALTH_RETRY_DELAY)
+            time.sleep(delay)
 
     def get_nodes_status(self, nodes: list[BaseNode] | None = None) -> dict[BaseNode, dict]:
         nodes_status = {}
@@ -4084,7 +4271,7 @@ class BaseNode(AutoSshContainerMixin):
         return ComparableScyllaVersion(self.scylla_version) > "5.2.0~dev"
 
     def _gen_cqlsh_cmd(self, command, keyspace, timeout, connect_timeout):
-        """cqlsh [options] [host [port]]"""
+        """Cqlsh [options] [host [port]]"""
         credentials = self.parent_cluster.get_db_auth()
         auth_params = "-u {} -p '{}'".format(*credentials) if credentials else ""
         use_keyspace = f"--keyspace {keyspace}" if keyspace else ""
@@ -4170,18 +4357,95 @@ class BaseNode(AutoSshContainerMixin):
         if "db-node" in self.name and self.is_nonroot_install and not self.is_scylla_logging_to_journal:
             log_file = str(self.offline_install_dir / "scylla-server.log")
         script = ConfigurationScriptBuilder(
-            syslog_host_port=self.test_config.get_logging_service_host_port(),
+            syslog_host_port=self.test_config.get_logging_service_host_port(self.ip_ssh_connections),
             logs_transport=self.parent_cluster.params.get("logs_transport"),
             hostname=self.name,
             log_file=log_file,
             # NOTE: only before the run start is marked: a later call keeps the checkpoint of this run
             vector_journal_from_now=self.journal_outlives_run and not self.journal_since,
             test_config=self.test_config,
+            disable_apt_triggers=not self.keeps_daily_apt_triggers,
             # NOTE: no 'disable_guest_firewall' here on purpose - this one re-runs on a live node
             #       to re-point the logs, long after boot, and flushing the tables there would
             #       take the rules of a running network nemesis with it
         ).to_string()
         self.remoter.sudo(shell_script_cmd(script, quote="'"))
+        if self.parent_cluster.params.get("logs_transport") == "vector":
+            self._ensure_vector_is_active()
+
+    def _vector_is_active(self) -> bool:
+        result = self.remoter.run(
+            "systemctl is-active vector.service", timeout=VECTOR_COMMAND_TIMEOUT, ignore_status=True, verbose=False
+        )
+        return result.stdout.strip() == "active"
+
+    def _vector_stays_active(self) -> bool:
+        if not self._vector_is_active():
+            return False
+
+        time.sleep(VECTOR_SETTLE_TIME)
+        return self._vector_is_active()
+
+    def _wait_for_vector_to_stay_active(self, text: str) -> bool:
+        return bool(
+            wait.wait_for(
+                func=self._vector_stays_active,
+                step=VECTOR_ACTIVE_CHECK_STEP,
+                timeout=VECTOR_ACTIVE_TIMEOUT,
+                throw_exc=False,
+                text=text,
+            )
+        )
+
+    def _vector_diagnostics(self) -> str:
+        outputs = []
+        for cmd in (
+            "systemctl status vector.service --no-pager --full",
+            "journalctl -u vector.service --no-pager -n 50",
+        ):
+            try:
+                output = self.remoter.sudo(
+                    cmd, timeout=VECTOR_COMMAND_TIMEOUT, ignore_status=True, verbose=False
+                ).stdout
+            except Exception as exc:  # noqa: BLE001
+                # the diagnostics only explain the failure, they must not replace it
+                output = f"failed to read: {exc!r}"
+            outputs.append(f"$ {cmd}\n{output}")
+        return "\n".join(outputs)
+
+    def _ensure_vector_is_active(self) -> None:
+        """Restart vector.service once if it is not active. Fail the node setup if it is still not active.
+
+        The logging scripts ignore a failed vector restart, so without this check a node joins the cluster with no logs.
+        """
+        if self._wait_for_vector_to_stay_active(text=f"Waiting for vector.service to stay active on {self.name}"):
+            return
+        self.log.warning(
+            "could not confirm that vector.service is active on node %s, restarting it once:\n%s",
+            self.name,
+            self._vector_diagnostics(),
+        )
+        try:
+            self.remoter.sudo(
+                "systemctl reset-failed vector.service", timeout=VECTOR_COMMAND_TIMEOUT, ignore_status=True
+            )
+            self.remoter.sudo("systemctl restart vector.service", timeout=VECTOR_RESTART_TIMEOUT, ignore_status=True)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("Failed to restart vector.service on node %s: %r", self.name, exc)
+
+        if self._wait_for_vector_to_stay_active(
+            text=f"Waiting for vector.service to stay active on {self.name} after its restart"
+        ):
+            return
+
+        raise NodeSetupFailed(
+            node=self,
+            error_msg=(
+                f"could not confirm that vector.service is active on node {self.name} after remote logging was "
+                "configured:\n"
+                f"{self._vector_diagnostics()}"
+            ),
+        )
 
     @property
     def scylla_packages_installed(self) -> List[str]:
@@ -4195,9 +4459,7 @@ class BaseNode(AutoSshContainerMixin):
         return []
 
     def get_scylla_config_param(self, config_param_name, verbose=True):
-        """
-        Get Scylla configuration parameter that not exists in the scylla.yaml
-        """
+        """Get Scylla configuration parameter that not exists in the scylla.yaml"""
         try:
             request_out = self.remoter.run(
                 f"sudo curl --request GET http://localhost:10000/v2/config/{config_param_name}"
@@ -4213,6 +4475,24 @@ class BaseNode(AutoSshContainerMixin):
         except Exception as e:  # noqa: BLE001
             self.log.error(f"Failed to retreive value of {config_param_name} parameter. Error: {e}")
             return None
+
+    def set_scylla_config_param(self, config_param_name: str, value: str) -> bool:
+        """
+        Live-update a Scylla configuration parameter on this node, without a restart.
+
+        Works only for options declared with liveness::LiveUpdate in scylladb.
+        This method itself does not touch scylla.yaml, so a node restart reverts the change
+        unless the caller also persists it there (as set_node_auto_repair does).
+        Returns True on success, False otherwise (e.g. node down or CQL unavailable).
+        """
+        try:
+            with self.parent_cluster.cql_connection_patient_exclusive(self) as session:
+                session.execute("UPDATE system.config SET value=%s WHERE name=%s", (value, config_param_name))
+            self.log.debug(f"Live-updated scylla config: {config_param_name}={value}")
+            return True
+        except Exception as e:  # noqa: BLE001
+            self.log.error(f"Failed to set {config_param_name}={value}. Error: {e}")
+            return False
 
     def install_epel(self):
         """
@@ -4270,6 +4550,8 @@ class BaseNode(AutoSshContainerMixin):
             self.log.extra["prefix"] = str(self)
 
     def disable_daily_triggered_services(self):
+        if self.keeps_daily_apt_triggers:
+            return
         if self.distro.uses_systemd and (self.distro.is_ubuntu or self.distro.is_debian):
             self.remoter.sudo(shell_script_cmd(disable_daily_apt_triggers(), quote="'"))
 
@@ -4354,10 +4636,16 @@ class BaseNode(AutoSshContainerMixin):
 
         return statistics_files
 
-    def sstable_folder_exists(self, keyspace_name: str, table_name: str, verbose=True) -> bool:
-        find_cmd = f"find /var/lib/scylla/data/{keyspace_name}/{table_name}-* -type d"
-        result = self.remoter.run(find_cmd, ignore_status=True, verbose=verbose)
-        return result.ok
+    def get_tables_with_sstable_folder(self) -> set[str]:
+        """Return "ks.table" of every table with a data folder, with one SSH call instead of one per table."""
+        table_dirs = self.remoter.sudo(
+            "find /var/lib/scylla/data -mindepth 2 -maxdepth 2 -type d", ignore_status=True, verbose=False
+        ).stdout.split()
+        # paths are /var/lib/scylla/data/<ks>/<table>-<uuid>
+        return {
+            f"{keyspace}.{table_dir.rsplit('-', 1)[0]}"
+            for keyspace, table_dir in (path.rsplit("/", 2)[-2:] for path in table_dirs)
+        }
 
     def reload_config(self):
         """
@@ -4516,6 +4804,9 @@ class BaseNode(AutoSshContainerMixin):
         After `disable_firewall()` has run an input chain has no such rule left, so anything
         found here is a ruleset which came back, or was never taken down.
 
+        The table of the CVE-2026-98432 mitigation (`apply_cve_2026_98432_mitigation()`) is left
+        out: its one rule drops only IPv4 TCP packets with IP options, which SCT never sends.
+
         Args:
             rules: the dumps `get_firewall_rules()` returns, headers included.
 
@@ -4525,11 +4816,19 @@ class BaseNode(AutoSshContainerMixin):
         blocking = []
         depth = 0
         input_chain_depth = None
+        skipped_table_depth = None
         for dumped in rules.splitlines():
             rule = dumped.strip()
             if rule.startswith("#"):
                 # the header of the next dump: nothing of the previous one is still open
-                depth, input_chain_depth = 0, None
+                depth, input_chain_depth, skipped_table_depth = 0, None, None
+                continue
+            if skipped_table_depth is None and re.match(rf"table\s+inet\s+{CVE_2026_98432_NFT_TABLE}\b", rule):
+                skipped_table_depth = depth
+            if skipped_table_depth is not None:
+                depth += rule.count("{") - rule.count("}")
+                if depth <= skipped_table_depth:
+                    skipped_table_depth = None
                 continue
             if re.match(r"-A INPUT .*-j\s+(REJECT|DROP)", rule) or re.match(r":INPUT\s+(DROP|REJECT)", rule):
                 blocking.append(rule)
@@ -4594,9 +4893,7 @@ class BaseNode(AutoSshContainerMixin):
 
 
 class FlakyRetryPolicy(RetryPolicy):
-    """
-    A retry policy that retries 5 times
-    """
+    """A retry policy that retries 5 times"""
 
     def _retry_message(self, msg, retry_num):
         if retry_num < 5:
@@ -4645,9 +4942,10 @@ class DeadNode:
 
 
 class BaseCluster:
-    """
-    Cluster of Node objects.
-    """
+    """Cluster of Node objects."""
+
+    # How the runner reaches this cluster's nodes, when it differs from the run's `ip_ssh_connections`
+    ip_ssh_connections: str | None = None
 
     def __init__(
         self,
@@ -4760,9 +5058,7 @@ class BaseCluster:
 
     @property
     def auto_bootstrap(self):
-        """
-        When enabled scylla nodes will be bootstraped automatically on first boot
-        """
+        """When enabled scylla nodes will be bootstraped automatically on first boot"""
         return not self.params.get("use_legacy_cluster_init")
 
     @cached_property
@@ -5047,7 +5343,7 @@ class BaseCluster:
         for node in self.nodes:
             node.destroy()
 
-    def terminate_node(self, node: BaseNode, scylla_shards: int = 0) -> None:
+    def terminate_node(self, node: BaseNode, scylla_shards: int | None = None) -> None:
         # NOTE: BaseNode.scylla_shards uses SSH commands to get actual numbers which is not possible on a dead node.
         #       In such cases, a caller needs to get the number of shards before the node dies and provide it.
         if node.ip_address not in self.dead_nodes_ip_address_list:
@@ -5058,22 +5354,30 @@ class BaseCluster:
                     private_ip=node.private_ip_address,
                     ipv6_ip=node.ipv6_ip_address if self.test_config.IP_SSH_CONNECTIONS == "ipv6" else "",
                     ip_address=node.ip_address,
-                    shards=scylla_shards or node.scylla_shards,
+                    shards=node.scylla_shards if scylla_shards is None else scylla_shards,
                     termination_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f"),
                     terminated_by_nemesis=node.running_nemesis,
                 )
             )
         if node in self.nodes:
             self.nodes.remove(node)
+        collector_class = {"loader": LoaderLogCollector, "monitor": MonitorLogCollector}.get(
+            node.node_type, ScyllaLogCollector
+        )
         try:
-            ScyllaLogCollector.cluster_log_type = node.name
-            log_links = ScyllaLogCollector(
+            # local_search_path: pick up what SCT saved locally without SSH, like console_output.log.
+            # collect_node_logs: the inactive-node scan of collect_logs() would copy those files a second time.
+            log_links = collector_class(
                 [node],
                 test_id=self.test_config.test_id(),
                 storage_dir=os.path.join(self.logdir, "collected_logs"),
                 params=self.params,
-            ).collect_logs()
-            self.test_config.argus_client().submit_sct_logs([LogLink(log_name=node.name, log_link=log_links[0])])
+                cluster_log_type=node.name,
+            ).collect_node_logs(local_search_path=node.logdir)
+            if log_links:
+                self.test_config.argus_client().submit_sct_logs([LogLink(log_name=node.name, log_link=log_links[0])])
+            else:
+                self.log.warning("No logs were collected for node %s", node.name)
         except Exception as exc:  # noqa: BLE001
             self.log.error("Failed to collect logs for node %s: %s", node.name, exc)
         with DbNodeLogger(self.nodes, "terminate node", target_node=node):
@@ -5166,7 +5470,7 @@ class BaseCluster:
         self.log.debug("ssl_context: %s", str(ssl_context))
 
         kwargs = dict(contact_points=node_ips, port=port, ssl_context=ssl_context)
-        if self.test_config.IP_SSH_CONNECTIONS == "public":
+        if node.ip_ssh_connections == "public":
             kwargs["allow_control_connection_query_fallback"] = ControlConnectionQueryFallback.SkipPoolCreation
         elif self.params.get("use_zero_nodes"):
             kwargs["allow_control_connection_query_fallback"] = ControlConnectionQueryFallback.Fallback
@@ -5280,7 +5584,6 @@ class BaseCluster:
             - If a connection bundle file is available in the parent cluster, it will be used for the connection.
             - If no connection bundle file is provided, the method will use the WhiteListRoundRobinPolicy with the specified nodes.
         """
-
         wlrr, node_ips = self.get_load_balancing_policy(whitelist_nodes=whitelist_nodes)
         return self._create_session(
             node=node,
@@ -5404,7 +5707,6 @@ class BaseCluster:
 
         If the maximum number of retries is exceeded, the exception is raised.
         """
-
         kwargs = locals()
         del kwargs["self"]
         return self.cql_connection_exclusive(**kwargs)
@@ -5415,8 +5717,35 @@ class BaseCluster:
         return set(ks_rf.replication_factors) == {1}
 
     @staticmethod
-    def is_table_has_no_sstables(keyspace_name: str, node: BaseNode, table_name: str, **kwarg) -> bool:
-        return not bool(node.sstable_folder_exists(keyspace_name, table_name, verbose=False))
+    def _parse_cfstats_partitions(cfstats_output: str) -> dict[str, int]:
+        """Map 'ks.table' to its 'Number of partitions (estimate)' from plain 'nodetool cfstats' output."""
+        partitions = {}
+        keyspace = table = None
+        for line in map(str.strip, cfstats_output.splitlines()):
+            if match := re.match(r"Keyspace\s*:\s*(.+)$", line):
+                keyspace, table = match.group(1), None
+            elif match := re.match(r"Table:\s*(.+)$", line):
+                table = match.group(1)
+            elif keyspace and table and (match := re.match(r"Number of partitions \(estimate\):\s*(\d+)", line)):
+                partitions[f"{keyspace}.{table}"] = int(match.group(1))
+        return partitions
+
+    def _tables_with_rows(self, cql_session, table_names: set[str]) -> set[str]:
+        """SCT-1380: the cfstats estimate counts sstable partitions only, it is 0 for a logstor table (no sstables)
+        and for data still in memtables, so ask CQL directly.
+        """
+        # logstor tables are user tables; reading system ones keeps virtual tables and can kill the connection
+        user_tables = [name for name in table_names if not is_system_keyspace(name.split(".", 1)[0])]
+        statements = [('SELECT * FROM "{}"."{}" LIMIT 1'.format(*name.split(".", 1)), ()) for name in user_tables]
+        results = execute_concurrent(cql_session, statements, concurrency=32, raise_on_first_error=False)
+        tables = set()
+        for name, (success, result) in zip(user_tables, results):
+            if not success:
+                self.log.warning("Failed to read a row from %s table. Error: %s", name, result)
+            # Scylla can cut an empty first page after query_tombstone_page_limit tombstones
+            elif result.one() or result.has_more_pages:
+                tables.add(name)
+        return tables
 
     def get_non_system_ks_cf_with_tablets_list(
         self,
@@ -5536,38 +5865,32 @@ class BaseCluster:
                 result.add(table_name)
 
             if is_column_type and filter_empty_tables:
-                for i, table_name in enumerate(result.copy()):
-                    has_data = False
-                    try:
-                        self.log.debug(f"{i}: {table_name}")
-                        res = db_node.run_nodetool(
-                            sub_cmd="cfstats",
-                            args=table_name,
-                            timeout=300,
-                            warning_event_on_exception=(
-                                Failure,
-                                UnexpectedExit,
-                                Libssh2_UnexpectedExit,
-                            ),
-                            publish_event=False,
-                            retry=3,
-                        )
-                        cf_stats = db_node._parse_cfstats(res.stdout)
-                        has_data = bool(cf_stats["Number of partitions (estimate)"])
-                    except Exception as exc:  # noqa: BLE001
-                        self.log.warning(f"Failed to get rows from {table_name} table. Error: {exc}")
-
-                    if not has_data:
-                        # SCT-1380: the cfstats estimate counts sstable partitions only, it is 0 for a logstor
-                        # table (no sstables) and for data still in memtables, so ask CQL directly.
-                        keyspace, table = table_name.split(".", 1)
-                        try:
-                            has_data = bool(cql_session.execute(f'SELECT * FROM "{keyspace}"."{table}" LIMIT 1').one())
-                        except Exception as exc:  # noqa: BLE001
-                            self.log.warning(f"Failed to read a row from {table_name} table. Error: {exc}")
-
-                    if not has_data:
-                        result.discard(table_name)
+                # one cfstats for all tables, not one SSH call per table (5000 tables) or per keyspace (1000 keyspaces)
+                try:
+                    self.log.debug(f"Getting partition estimates of {len(result)} tables")
+                    res = db_node.run_nodetool(
+                        sub_cmd="cfstats",
+                        # covers all tables of the node: up to 96 s measured for 5000 tables on 16 shards
+                        timeout=max(300, 0.1 * len(result)),
+                        warning_event_on_exception=(
+                            Failure,
+                            UnexpectedExit,
+                            Libssh2_UnexpectedExit,
+                        ),
+                        publish_event=False,
+                        retry=3,
+                        verbose=False,
+                    )
+                    partitions = self._parse_cfstats_partitions(res.stdout)
+                    if not partitions:
+                        raise ValueError("no partition estimates in cfstats output")
+                    zero_estimate = {table_name for table_name in result if not partitions.get(table_name)}
+                    result = (result - zero_estimate) | self._tables_with_rows(cql_session, zero_estimate)
+                except Exception as exc:  # noqa: BLE001
+                    # the filter is best-effort: an empty list would skip or break the callers
+                    self.log.warning(
+                        f"Failed to get partition estimates, empty tables are not filtered out. Error: {exc}"
+                    )
 
             if filter_func is not None:
                 self.get_keyspace_info.cache_clear()
@@ -5584,19 +5907,6 @@ class BaseCluster:
         ks_cf_list = list(regular_table_names - materialized_view_table_names)
         ks_cf_list = [".".join([cql_quote_if_needed(v) for v in ks_cf.split(".", maxsplit=1)]) for ks_cf in ks_cf_list]
         return ks_cf_list
-
-    def is_table_has_data(self, session, table_name: str) -> (bool, Optional[Exception]):
-        """
-        Return True if `table_name` has data in it.
-        Checking if a result page with any data is received.
-        """
-        try:
-            result = session.execute(SimpleStatement(f"SELECT * FROM {table_name}", fetch_size=10))
-            return result and bool(len(result.one())), None
-
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning(f"Failed to get rows from {table_name} table. Error: {exc}")
-            return False, exc
 
     def get_all_tables_with_cdc(self, db_node: BaseNode) -> List[str]:
         """Return list of all tables with enabled cdc feature
@@ -5692,6 +6002,104 @@ class NodeSetupFailed(Exception):
         return self.__str__()
 
 
+def ensure_docker_version(node: BaseNode) -> None:
+    """Preflight: the node runs Docker Engine at DOCKER_MIN_VERSION or newer.
+
+    SCT never upgrades Docker: on a shared host that restarts the daemon under other jobs' containers. A too old one
+    fails the setup, naming both versions, so the host owner can act. The server is asked as the SSH user, the way the
+    run uses it, so a stopped Docker or a user outside the `docker` group fails here too.
+    """
+    client = node.remoter.run("docker --version", ignore_status=True)
+    if client.failed:
+        raise NodeSetupFailed(node=node, error_msg="Docker is not installed")
+    if "podman" in client.stdout.lower():
+        raise NodeSetupFailed(node=node, error_msg="`docker` is the Podman shim, SCT needs Docker Engine")
+    server = node.remoter.run("docker version --format '{{.Server.Version}}'", ignore_status=True)
+    found = server.stdout.strip()
+    # An empty version: the client talks to no server, e.g. a docker context pointing elsewhere
+    if server.failed or not found:
+        raise NodeSetupFailed(node=node, error_msg=DOCKER_UNUSABLE)
+    if tuple(int(part) for part in re.findall(r"\d+", found)[:2]) >= DOCKER_MIN_VERSION:
+        return
+    needed = ".".join(map(str, DOCKER_MIN_VERSION))
+    raise NodeSetupFailed(node=node, error_msg=f"Docker {found} is older than {needed}, upgrade it on the host")
+
+
+def ensure_docker_free_space(node: BaseNode, min_free_gb: int) -> None:
+    """Fail before the first image pull when the node's Docker image store can't take the run's images.
+
+    Images no container uses are removed first. Setup fails only if the space is still short, naming the store and both
+    sizes, instead of a pull failing mid-test with "no space left on device".
+    """
+    if not min_free_gb:
+        return
+    # ponytail: assumes containerd's default root; a host with a custom `root` in containerd's config is measured wrong
+    store = node.remoter.sudo(shell_script_cmd(DOCKER_IMAGE_STORE_PROBE, quote="'"), verbose=False).stdout.split()[-1]
+
+    def free_gb() -> int:
+        # No pipe: a df failure (e.g. a missing store) fails the run with df's own error
+        return int(node.remoter.run(f"df --output=avail -BG {store}", verbose=False).stdout.split()[-1].rstrip("G"))
+
+    if (free := free_gb()) >= min_free_gb:
+        return
+    node.log.warning("Only %sGB free in %s, removing images no container uses", free, store)
+    node.remoter.sudo("docker image prune --all --force", ignore_status=True)
+    if (free := free_gb()) < min_free_gb:
+        raise NodeSetupFailed(
+            node=node,
+            error_msg=f"Docker image store {store} has {free}GB free, the run needs {min_free_gb}GB "
+            "(docker_min_free_space_gb_loader/_monitor)",
+        )
+
+
+@dataclass
+class _DockerHostCheck:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    # The Docker roles (loader, monitor) this run has on the host, registered before any role's setup starts
+    roles: set[str] = field(default_factory=set)
+    checked: bool = False
+
+
+# Hosts of this run, by private address. A host with several roles (a lab host that is both loader and monitor) is
+# checked once, by the first role to reach it, against the sum of all its roles' space, before either role pulls.
+_DOCKER_HOST_CHECKS: dict[str, _DockerHostCheck] = {}
+
+
+def register_docker_host_role(address: str, role: str) -> None:
+    """Record that this run uses the host at `address` as a loader or monitor, for its Docker preflight."""
+    _DOCKER_HOST_CHECKS.setdefault(address, _DockerHostCheck()).roles.add(role)
+
+
+def docker_host_preflight(node: BaseNode, params, role: str) -> None:
+    """Preflight of the Docker a loader or monitor runs on: version, then free space for the images of every role the
+    host has in this run.
+    """
+    host = _DOCKER_HOST_CHECKS.setdefault(node.private_ip_address, _DockerHostCheck())
+    with host.lock:
+        if host.checked:
+            return
+        ensure_docker_version(node)
+        min_free_gb = sum(params.get(f"docker_min_free_space_gb_{each}") or 0 for each in host.roles | {role})
+        ensure_docker_free_space(node, min_free_gb)
+        host.checked = True
+
+
+def ensure_monitoring_ports_free(node: BaseNode) -> None:
+    """Preflight: the monitoring stack's ports are free on the monitor host.
+
+    A taken port fails the setup naming the port and what holds it, before any container starts. Lab host owners keep
+    these ports free (e.g. Fedora's Cockpit, on 9090, is disabled on lab hosts).
+    """
+    taken = {}
+    for line in node.remoter.sudo("ss -Hltnp", verbose=False).stdout.splitlines():
+        fields = line.split()
+        port = int(fields[3].rsplit(":", 1)[1])
+        if service := MONITORING_STACK_PORTS.get(port):
+            taken.setdefault(port, f"{port} ({service}) is held by {fields[5] if len(fields) > 5 else 'a process'}")
+    if taken:
+        raise NodeSetupFailed(node=node, error_msg=f"Monitoring stack ports are taken: {'; '.join(taken.values())}")
+
+
 class NodeSetupTimeout(Exception):
     pass
 
@@ -5706,6 +6114,15 @@ def _drain_queued_failures(task_queue: queue.Queue) -> list[tuple]:
             return failures
         if exception_details:
             failures.append((node, exception_details))
+
+
+def _report_dc_and_rack_to_argus(node: BaseNode) -> None:
+    """Report the datacenter and the rack name of `node` to Argus. A failure is logged and not raised."""
+    try:
+        node.update_rack_info_in_argus(node.datacenter, node.node_rack)
+    except Exception:  # noqa: BLE001
+        LOGGER.warning("Failure setting dc/rack information for %s in Argus.", node)
+        LOGGER.debug("Exception details:\n", exc_info=True)
 
 
 def wait_for_init_wrap(method):
@@ -5784,8 +6201,8 @@ def wait_for_init_wrap(method):
                 )
             except queue.Empty:
                 pass
-            if timeout and time_elapsed / 60 > timeout:
-                msg = "TIMEOUT [%d min]: Waiting for node(-s) setup/startup(%d/%d) expired!" % (
+            if timeout and time_elapsed > timeout:
+                msg = "TIMEOUT [%d s]: Waiting for node(-s) setup/startup(%d/%d) expired!" % (
                     timeout,
                     len(results),
                     len(node_list),
@@ -5845,12 +6262,17 @@ def wait_for_init_wrap(method):
             # Check DB nodes for UN
             if isinstance(cl_inst, BaseScyllaCluster):
                 cl_inst.wait_for_nodes_up_and_normal(nodes=node_list, verification_node=node_list[0], timeout=timeout)
-            for node in node_list:
                 try:
-                    node.update_rack_info_in_argus(node.datacenter, node.node_rack)
+                    cl_inst.read_dc_and_rack_names(nodes=node_list, verification_node=node_list[0])
                 except Exception:  # noqa: BLE001
-                    LOGGER.warning("Failure settings dc/rack infomration for %s in Argus.", node)
+                    LOGGER.warning("Failure reading dc/rack names from nodetool status of %s.", node_list[0])
                     LOGGER.debug("Exception details:\n", exc_info=True)
+                cl_inst.run_func_parallel(func=_report_dc_and_rack_to_argus, node_list=node_list)
+            else:
+                # A node of another cluster type takes its rack name from the tester, which asks the DB cluster
+                # on every call, so these nodes are not asked all at once.
+                for node in node_list:
+                    _report_dc_and_rack_to_argus(node)
 
         time_elapsed = time.perf_counter() - start_time
         cl_inst.log.debug("TestConfig duration -> %s s", int(time_elapsed))
@@ -5864,16 +6286,39 @@ class ClusterNodesNotReady(Exception):
     pass
 
 
+# cap of the threads that check the nodes of a cluster at the same time, each thread opens its own SSH connection
+NODES_CHECK_MAX_WORKERS = 50
+
+
+def _check_nodes_in_parallel(check: Callable[[BaseNode], Any], nodes: list[BaseNode]) -> None:
+    """Run `check(node)` for every node, on up to NODES_CHECK_MAX_WORKERS nodes at the same time.
+
+    Raises the exception of the first failed node, in the order of `nodes`, the same one a serial loop
+    would raise. Nodes after it may already be checked by then. The checks that did not start yet are
+    cancelled, and the running ones are waited for.
+    """
+    if not nodes:
+        return
+    with ThreadPoolExecutor(
+        max_workers=min(len(nodes), NODES_CHECK_MAX_WORKERS), thread_name_prefix="NodesCheck"
+    ) as executor:
+        list(executor.map(check, nodes))
+
+
 class BaseScyllaCluster:
     name: str
     nodes: List[BaseNode]
     log: logging.Logger
+    # Set by RaftFeature once the feature reads True; feature flags never turn off
+    group0_limited_voters_enabled: bool = False
 
     def __init__(self, *args, **kwargs):
         self.nemesis_termination_event = threading.Event()
         self.nemesis = []
         self.nemesis_threads = []
         self.nemesis_count = 0
+        self.kms_key_rotation_stop_event = threading.Event()
+        self.kms_key_rotation_threads = []
         self.test_config = TestConfig()
         self._node_cycle = None
         self.vector_store_cluster = None
@@ -5901,7 +6346,7 @@ class BaseScyllaCluster:
             if self.name.find("oracle") > 0
             else self.params.get("append_scylla_args")
         )
-        return self._append_minicloud_reserve_memory(args or "")
+        return self._append_minicloud_cpu_overcommit(self._append_minicloud_reserve_memory(args or ""))
 
     def _append_minicloud_reserve_memory(self, args: str) -> str:
         """Leave the guest OS room to breathe on a lightweight minicloud guest.
@@ -5926,6 +6371,22 @@ class BaseScyllaCluster:
 
         self.log.info("minicloud: reserving %s of guest memory for the OS (--reserve-memory)", reserve)
         return f"{args} --reserve-memory {reserve}".strip()
+
+    def _append_minicloud_cpu_overcommit(self, args: str) -> str:
+        """Turn off reactor polling on minicloud guests, which share the host CPUs.
+
+        A polling reactor burns CPU even when idle, starving other guests.
+        Appended for the same reason as --reserve-memory.
+        """
+        if not is_minicloud_active(self.params) or not self.params.get("minicloud_scylla_overcommitted_cpu"):
+            return args
+
+        polling_flags = ("--idle-poll-time-us", "--poll-aio", "--overprovisioned")
+        if any(token.split("=", 1)[0] in polling_flags for token in args.split()):
+            return args
+
+        self.log.info("minicloud: starting Scylla without reactor polling (--idle-poll-time-us 0 --poll-aio 0)")
+        return f"{args} --idle-poll-time-us 0 --poll-aio 0".strip()
 
     def _drop_minicloud_scylla_memory_lock(self, node: BaseNode) -> None:
         """Start Scylla without --lock-memory on a minicloud guest that is not locked in the host.
@@ -5974,6 +6435,7 @@ class BaseScyllaCluster:
             params=self.params,
             test_config=self.test_config,
             msldap_server_info=KeyStore().get_ldap_ms_ad_credentials(),
+            ip_ssh_connections=self.ip_ssh_connections,
         )
         return ScyllaYaml(**cluster_params_builder.model_dump(exclude_unset=True, exclude_none=True))
 
@@ -6174,9 +6636,11 @@ class BaseScyllaCluster:
         self.log.info("Update DB packages duration -> %s s", int(time_elapsed))
 
     def update_seed_provider(self):
-        for node in self.nodes:
+        def _update_node_seed_provider(node):
             with node.remote_scylla_yaml() as scylla_yml:
                 scylla_yml.seed_provider = node.proposed_scylla_yaml.seed_provider
+
+        self.run_func_parallel(func=_update_node_seed_provider)
 
     def update_db_binary(self, node_list=None, start_service=True):
         if node_list is None:
@@ -6295,9 +6759,12 @@ class BaseScyllaCluster:
     def wait_for_schema_agreement(self):
         nodes_to_check = [node for node in self.nodes if not node.running_nemesis]
         assert nodes_to_check, "All nodes are under active nemesis, schema agreement could not be verified"
-        for node in nodes_to_check:
+
+        def check_node(node):
             err = check_schema_agreement_in_gossip_and_peers(node)
             assert not err, err
+
+        _check_nodes_in_parallel(check_node, nodes_to_check)
         self.log.debug("Schema agreement is reached")
         return True
 
@@ -6335,6 +6802,23 @@ class BaseScyllaCluster:
             return node_status
         status = self.get_nodetool_status(verification_node=verification_node, dc_aware=False)
         return status.get(ip_address, None)
+
+    def read_dc_and_rack_names(self, nodes: list[BaseNode], verification_node: BaseNode) -> None:
+        """Read the datacenter and the rack names of `nodes` from one `nodetool status` and keep them on the nodes.
+
+        A node that the status does not list keeps no name, and neither does any node when `verification_node`
+        cannot run Scylla commands. Such a node runs `nodetool status` on itself when it is asked for a name.
+
+        Args:
+            nodes: the nodes to keep the names on.
+            verification_node: the node that runs `nodetool status`.
+        """
+        if not verification_node._is_node_ready_run_scylla_commands():
+            return
+        status = verification_node.get_nodes_status(nodes=nodes)
+        for node in nodes:
+            node_status = status.get(node, {})
+            node.cache_dc_and_rack_names(dc_name=node_status.get("dc"), rack_name=node_status.get("rack"))
 
     def wait_for_nodes_up_and_normal(self, nodes=None, verification_node=None, iterations=60, sleep_time=3, timeout=0):
         @retrying(
@@ -6450,6 +6934,25 @@ class BaseScyllaCluster:
                 stack_trace = traceback.format_stack(current_thread_frames[nemesis_thread.ident])
                 threads_tracebacks.append("\n".join(stack_trace))
 
+    def get_ks_cf_with_most_sstables(self, db_node: BaseNode) -> str:
+        """Non-system table with the most sstables on db_node, using one SSH call instead of a cfstats per table."""
+        ks_cf_list = self.get_non_system_ks_cf_list(
+            db_node=db_node, filter_out_table_with_counter=True, filter_out_mv=True, filter_empty_tables=False
+        )
+        data_files = db_node.remoter.sudo(
+            "find /var/lib/scylla/data -mindepth 3 -maxdepth 3 -name '*-Data.db'", ignore_status=True, verbose=False
+        ).stdout.split()
+        # paths are /var/lib/scylla/data/<ks>/<table>-<uuid>/<sstable>-Data.db
+        sstables_count = Counter(
+            f"{keyspace}.{table_dir.rsplit('-', 1)[0]}"
+            for keyspace, table_dir, _ in (path.rsplit("/", 3)[-3:] for path in data_files)
+        )
+
+        def sstables_num(ks_cf):
+            return sstables_count[ks_cf.replace('"', "")]
+
+        return max(filter(sstables_num, ks_cf_list), key=sstables_num, default="keyspace1.standard1")
+
     def start_kms_key_rotation_thread(self) -> None:
         if self.params.get("cluster_backend") != "aws":
             return None
@@ -6468,8 +6971,7 @@ class BaseScyllaCluster:
 
         @raise_event_on_failure
         def _rotate_kms_key(kms_key_alias_name, kms_key_rotation_interval, db_cluster):
-            while True:
-                time.sleep(kms_key_rotation_interval * 60)
+            while not self.kms_key_rotation_stop_event.wait(kms_key_rotation_interval * 60):
                 try:
                     aws_kms.rotate_kms_key(kms_key_alias_name=kms_key_alias_name)
                 except Exception:  # noqa: BLE001
@@ -6477,6 +6979,9 @@ class BaseScyllaCluster:
                         message=f"Failed to rotate AWS KMS key for the '{kms_key_alias_name}' alias",
                         traceback=traceback.format_exc(),
                     ).publish()
+                # Teardown may have asked to stop during the rotation: don't start a check of the nodes then
+                if self.kms_key_rotation_stop_event.is_set():
+                    break
                 try:
                     ready_nodes = [node for node in db_cluster.data_nodes if node.remoter and node.db_up()]
                     if not ready_nodes:
@@ -6488,29 +6993,11 @@ class BaseScyllaCluster:
                     ) as target_node:
                         self.log.debug("Target node for 'rotate_kms_key' is %s", target_node.name)
 
-                        ks_cf_list = db_cluster.get_non_system_ks_cf_list(
-                            db_node=target_node,
-                            filter_out_table_with_counter=True,
-                            filter_out_mv=True,
-                            filter_empty_tables=True,
+                        chosen_ks_cf = db_cluster.get_ks_cf_with_most_sstables(db_node=target_node)
+                        # One SSH call per sstable makes a check run for minutes: teardown stops it between sstables
+                        SstableUtils(db_node=target_node, ks_cf=chosen_ks_cf).check_that_sstables_are_encrypted(
+                            stop_event=self.kms_key_rotation_stop_event
                         )
-                        chosen_ks_cf, chosen_ks_cf_sstables_num = "keyspace1.standard1", 0
-                        for ks_cf in ks_cf_list:
-                            res = target_node.run_nodetool(
-                                sub_cmd="cfstats",
-                                args=ks_cf,
-                                timeout=300,
-                                retry=3,
-                                publish_event=False,
-                                warning_event_on_exception=(Failure, UnexpectedExit, Libssh2_UnexpectedExit),
-                            )
-                            if res:
-                                cf_stats = target_node._parse_cfstats(res.stdout)
-                                if int(cf_stats["SSTable count"]) > chosen_ks_cf_sstables_num:
-                                    chosen_ks_cf, chosen_ks_cf_sstables_num = ks_cf, int(cf_stats["SSTable count"])
-                            else:
-                                self.log.warning("Failed to get cf_stats for the '%s' table", ks_cf)
-                        SstableUtils(db_node=target_node, ks_cf=chosen_ks_cf).check_that_sstables_are_encrypted()
                 except SstablesNotFound as exc:
                     self.log.warning(f"Couldn't check the fact of encryption (KMS) for sstables: {exc}")
                 except IndexError:
@@ -6537,6 +7024,7 @@ class BaseScyllaCluster:
             daemon=True,
         )
         kms_key_rotation_thread.start()
+        self.kms_key_rotation_threads.append(kms_key_rotation_thread)
         return None
 
     def start_azure_kms_key_rotation_thread(self) -> None:
@@ -6550,17 +7038,19 @@ class BaseScyllaCluster:
 
         def _rotate():
             azure_service = AzureService()
+            vault_uri = AzureKmsProvider.get_vault_uri(region, azure_service)
+            key_name = AzureKmsProvider.get_key_name_for_test(test_id)
 
-            while True:
-                time.sleep(self.params.get("kms_key_rotation_interval") * 60)
+            while not self.kms_key_rotation_stop_event.wait(self.params.get("kms_key_rotation_interval") * 60):
                 try:
-                    key_uri = AzureKmsProvider.get_key_uri_for_test(region, test_id)
-                    rotated_key_id = azure_service.rotate_vault_key(key_uri)
+                    rotated_key_id = azure_service.rotate_vault_key(vault_uri, key_name)
                     self.log.info(f"Azure KMS key rotated for test {test_id}: {rotated_key_id}")
                 except AzureResourceNotFoundError as e:
                     self.log.error(f"Azure KMS key not found for rotation: {e}")
 
-        threading.Thread(target=_rotate, daemon=True, name="AzureKmsRotationThread").start()
+        rotation_thread = threading.Thread(target=_rotate, daemon=True, name="AzureKmsRotationThread")
+        rotation_thread.start()
+        self.kms_key_rotation_threads.append(rotation_thread)
         self.log.info("Started Azure KMS rotation thread for test: %s", test_id)
         return None
 
@@ -6580,17 +7070,30 @@ class BaseScyllaCluster:
             location = gcp_kms_config["keyring_location"]
             key_name = GcpKmsProvider.get_key_name_for_test(test_id)
             gcp_kms = GcpKms(project_id, location, key_name)
-            while True:
-                time.sleep(self.params.get("kms_key_rotation_interval") * 60)
+            while not self.kms_key_rotation_stop_event.wait(self.params.get("kms_key_rotation_interval") * 60):
                 try:
                     gcp_kms.rotate_key()
                     self.log.info("GCP KMS key rotated")
                 except GoogleCloudError:
                     self.log.error("Failed to rotate GCP KMS key")
 
-        threading.Thread(target=_rotate, daemon=True, name="GcpKmsRotationThread").start()
+        rotation_thread = threading.Thread(target=_rotate, daemon=True, name="GcpKmsRotationThread")
+        rotation_thread.start()
+        self.kms_key_rotation_threads.append(rotation_thread)
         self.log.info("Started GCP KMS rotation thread for test: %s", test_id)
         return None
+
+    def stop_kms_key_rotation_threads(self, timeout: float = 120) -> None:
+        """End the KMS key rotation loops of all backends.
+
+        Teardown calls it, so the keys stop rotating and the nodes stop being checked while the logs are
+        collected and the cluster is destroyed or kept.
+        """
+        self.kms_key_rotation_stop_event.set()
+        for rotation_thread in self.kms_key_rotation_threads:
+            rotation_thread.join(timeout)
+            if rotation_thread.is_alive():
+                self.log.warning("%s is still running %ss after the stop request", rotation_thread.name, timeout)
 
     def scylla_configure_non_root_installation(self, node, devname):
         node.stop_scylla_server(verify_down=False)
@@ -6611,8 +7114,26 @@ class BaseScyllaCluster:
             f"sed -ie 's/^rpc_address: .*/rpc_address: {node.ip_address}/g' {node.offline_install_dir}/etc/scylla/scylla.yaml"
         )
 
+    def _deploy_scylla_d_overrides(self, node: BaseNode) -> None:
+        for config_file_path in self.params.get("scylla_d_overrides_files"):
+            config_file = Path(get_sct_root_path()) / config_file_path
+            text = config_file.read_text()
+            content = override_content(config_file, text, self.params)
+            if content != text:
+                self.log.info(
+                    "minicloud: %s for %s is the host figure scaled per db guest:\n%s",
+                    config_file.name,
+                    node.name,
+                    content,
+                )
+            remote_path = f"/etc/scylla.d/{config_file.name}"
+            with remote_file(remoter=node.remoter, remote_path=remote_path, sudo=True) as fobj:
+                fobj.truncate(0)  # first clear the file
+                fobj.write(content)
+
     def node_setup(self, node: BaseNode, verbose: bool = False, timeout: int = 3600):  # noqa: PLR0912, PLR0914, PLR0915
         node.wait_ssh_up(verbose=verbose, timeout=timeout)
+        node.install_minicloud_ca()
 
         if node.distro.is_rhel_like or self.params.get("cluster_backend") == "oci":
             node.disable_firewall()
@@ -6760,11 +7281,7 @@ class BaseScyllaCluster:
             # So this make sure the "mdadm --create" command will get enough time to finish.
             node.remoter.run('sudo bash -cxe "%s"' % hybrid_raid_setup_cmd, timeout=7200)
 
-        for config_file_path in self.params.get("scylla_d_overrides_files"):
-            config_file = Path(get_sct_root_path()) / config_file_path
-            with remote_file(remoter=node.remoter, remote_path=f"/etc/scylla.d/{config_file.name}", sudo=True) as fobj:
-                fobj.truncate(0)  # first clear the file
-                fobj.write(config_file.read_text())
+        self._deploy_scylla_d_overrides(node)
         self._drop_minicloud_scylla_memory_lock(node)
 
         # code to increase java heap memory to scylla-jmx (because of #7609)
@@ -6852,7 +7369,7 @@ class BaseScyllaCluster:
         else:
             agent_backup_general_config = None
         node.update_manager_agent_backup_config(
-            region=next(iter(self.params.region_names), ""),
+            region=backup_bucket_region(self.params),
             general_config=agent_backup_general_config,
         )
 
@@ -6905,7 +7422,7 @@ class BaseScyllaCluster:
             # NOTE: vector runs unconfined, and relabelling its port would take it away from its reverse SSH tunnel
             return
         node.install_package("policycoreutils-python-utils")
-        _, syslogng_port = self.test_config.get_logging_service_host_port()
+        _, syslogng_port = self.test_config.get_logging_service_host_port(node.ip_ssh_connections)
         node.remoter.sudo(f"semanage port -a -t syslogd_port_t -p tcp {syslogng_port}")
 
     @staticmethod
@@ -6923,10 +7440,13 @@ class BaseScyllaCluster:
                     "Check network connectivity and DNS configuration. "
                     "Diagnostics have been captured in the node log.",
                 )
-            try:
-                disks = node.detect_disks(nvme=True)
-            except AssertionError:
-                disks = node.detect_disks(nvme=False)
+            if node.parent_cluster.params.get("scylla_setup_no_raid"):
+                disks = []
+            else:
+                try:
+                    disks = node.detect_disks(nvme=True)
+                except AssertionError:
+                    disks = node.detect_disks(nvme=False)
             node.scylla_setup(disks, devname)
 
     def _reuse_cluster_setup(self, node):
@@ -7016,10 +7536,16 @@ class BaseScyllaCluster:
         if check_node_health:
             node_list[0].check_node_health()
 
-    def restart_scylla(self, nodes=None, random_order=False):
+    def restart_scylla(self, nodes=None, random_order=False, *, random_generator: random.Random | None = None):
+        """Restart Scylla on ``nodes`` (all by default) one after another.
+
+        :param random_generator: shuffles the nodes when ``random_order`` is set. Nemesis code passes
+            ``NemesisRunner.random`` so the order replays from nemesis_seed; other callers leave it unset.
+        """
         nodes_to_restart = (nodes or self.nodes)[:]  # create local copy of nodes list
         if random_order:
-            random.shuffle(nodes_to_restart)
+            random_generator = random_generator or random.Random()
+            random_generator.shuffle(nodes_to_restart)
         self.log.info("Going to restart Scylla on %s", [n.name for n in nodes_to_restart])
         for node in nodes_to_restart:
             node.stop_scylla(verify_down=True)
@@ -7028,8 +7554,7 @@ class BaseScyllaCluster:
 
     @retrying(n=30, sleep_time=10, allowed_exceptions=ClusterNodesNotReady)
     def wait_all_nodes_un(self):
-        for node in self.nodes:
-            self.check_nodes_up_and_normal(verification_node=node)
+        _check_nodes_in_parallel(lambda node: self.check_nodes_up_and_normal(verification_node=node), self.nodes)
 
     def restart_binary_protocol(self, nodes=None, random_order=False, verify_up=True):
         nodes_to_restart = (nodes or self.nodes)[:]  # create local copy of nodes list
@@ -7239,7 +7764,7 @@ class BaseScyllaCluster:
         return manager_tool.add_cluster(**add_cluster_params)
 
     def is_additional_data_volume_used(self) -> bool:
-        """return true if additional data volume is configured
+        """Return true if additional data volume is configured
 
         :returns: if ebs volumes attached return true
         :rtype: {bool}
@@ -7296,6 +7821,9 @@ class BaseScyllaCluster:
 
 
 class BaseLoaderSet:
+    # False for a host other jobs share: setup then leaves its Docker alone, and the preflight check fails a missing one
+    owns_host = True
+
     def __init__(self, params):
         self._loader_cycle = None
         self.params = params
@@ -7322,6 +7850,7 @@ class BaseLoaderSet:
     def node_setup(self, node, verbose=False, **kwargs):
         node.log.info("Setup in BaseLoaderSet")
         node.wait_ssh_up(verbose=verbose)
+        node.install_minicloud_ca()
 
         if self.params.get("cluster_backend") == "oci":
             node.disable_firewall()
@@ -7333,6 +7862,10 @@ class BaseLoaderSet:
         # update repo cache and system after system is up
         node.update_repo_cache()
 
+        # The address the monitor scrapes the loader at. A reused loader finds the exporter setup started, so the
+        # monitor's reconfigure_scylla_monitoring writes its target with the right port
+        node.node_exporter_port = NodeExporterSetup().install(node, scrape_host=normalize_ipv6_url(node.ip_address))
+
         if TestConfig().REUSE_CLUSTER:
             self.kill_stress_thread()
             reconfigure_vector_on_node(node, self.params, TestConfig())
@@ -7340,9 +7873,6 @@ class BaseLoaderSet:
                 self._generate_loader_certs(node)
                 install_client_certificate(node.remoter, node.ip_address, force=True)
             return
-
-        node_exporter_setup = NodeExporterSetup()
-        node_exporter_setup.install(node)
 
         if self.params.get("bare_loaders"):
             node.log.info("Don't install anything because bare loaders requested")
@@ -7360,12 +7890,14 @@ class BaseLoaderSet:
             '>> /etc/security/limits.d/20-coredump.conf"'
         )
         if result.exit_status == 0:
+            # Its Docker and images come with the image: a prune for space would remove the pre-pulled images
             node.log.debug("Skip loader setup for using a prepared AMI")
         else:
-            if node.distro.is_fedora:
-                self._install_docker_on_fedora(node)
-            node.remoter.run("sudo usermod -aG docker $USER", change_context=True)
-
+            if self.owns_host:
+                if node.distro.is_fedora:
+                    self._install_docker_on_fedora(node)
+                node.remoter.run("sudo usermod -aG docker $USER", change_context=True)
+            docker_host_preflight(node, self.params, "loader")
         # Login to Docker Hub.
         docker_hub_login(remoter=node.remoter)
 
@@ -7486,7 +8018,12 @@ class BaseLoaderSet:
 class BaseMonitorSet:
     # This is a Mixin for monitoring cluster and should not be inherited
     DB_NODES_IP_ADDRESS = "ip_address"
+    # False for a host other jobs share: setup then leaves its Docker, firewall and packages alone, and fails a stack
+    # that doesn't start instead of restarting it
+    owns_host = True
     json_file_params_for_replace = {"$test_name": get_test_name()}
+    # Parallel callers (e.g. parallel decommissions) race on the same targets files
+    _reconfigure_lock = threading.Lock()
 
     def __init__(self, targets, params, monitor_id: str = None):
         self.targets = targets
@@ -7607,8 +8144,9 @@ class BaseMonitorSet:
     def node_setup(self, node, **kwargs):
         node.log.info("TestConfig in BaseMonitorSet")
         node.wait_ssh_up()
+        node.install_minicloud_ca()
 
-        if node.distro.is_rhel_like or self.params.get("cluster_backend") == "oci":
+        if self.owns_host and (node.distro.is_rhel_like or self.params.get("cluster_backend") == "oci"):
             node.disable_firewall()
             node.upgrade_ssh_packages()
 
@@ -7619,6 +8157,8 @@ class BaseMonitorSet:
 
         if self.test_config.REUSE_CLUSTER:
             reconfigure_vector_on_node(node, self.params, self.test_config)
+            # Finds the exporter setup started: reconfigure_scylla_monitoring rewrites the monitor's target with its port
+            node.node_exporter_port = self.install_node_exporter(node)
             self.configure_scylla_monitoring(node)
             self.restart_scylla_monitoring(sct_metrics=True)
             set_grafana_url(f"http://{normalize_ipv6_url(node.external_address)}:{self.grafana_port}")
@@ -7630,6 +8170,8 @@ class BaseMonitorSet:
         try:
             self.start_scylla_monitoring(node)
         except Failure, UnexpectedExit, Libssh2_UnexpectedExit:
+            if not self.owns_host:
+                raise
             self.restart_scylla_monitoring()
         # The time will be used in url of Grafana monitor,
         # the data from this point to the end of test will
@@ -7729,127 +8271,38 @@ class BaseMonitorSet:
                 docker_hub_login(remoter=node.remoter)
             return
 
-        node.update_repo_cache()
+        missing = node.remoter.run(shell_script_cmd(MONITOR_PREREQS_PROBE, quote="'"), verbose=False).stdout.split()
+        node.log.info("Missing monitor prerequisites: %s", missing or "none")
 
-        prereqs_script = dedent("""
-            # Function to wait for apt locks to be released
-            wait_for_apt_lock() {
-                echo "Waiting for apt locks to be released..."
-                local max_attempts=60
-                local attempt=0
-                while fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock /var/lib/dpkg/lock-frontend /var/cache/apt/archives/lock >/dev/null 2>&1; do
-                    if [ $attempt -ge $max_attempts ]; then
-                        echo "Timeout waiting for apt lock after $max_attempts attempts"
-                        exit 1
-                    fi
-                    echo "Apt is locked by another process, waiting... (attempt $((attempt+1))/$max_attempts)"
-                    sleep 10
-                    attempt=$((attempt+1))
-                done
-                echo "Apt locks are free, proceeding..."
-            }
+        # node_setup refreshed the repo cache just before
+        if packages := [item for item in missing if item in MONITOR_PREREQ_PACKAGES]:
+            node.install_package(" ".join(packages))
 
-            # Function to install Docker and Python basics on Debian/Ubuntu
-            install_debian_pkgs() {
-                echo "Detected Debian/Ubuntu system..."
+        if "python-libs" in missing:
+            node.remoter.sudo(shell_script_cmd(MONITOR_PYTHON_LIBS_INSTALL_SCRIPT, quote="'"))
 
-                # 1. Wait for apt lock and update existing list of packages
-                wait_for_apt_lock
-                apt-get update
+        if docker_problem := {"docker", "docker-group"}.intersection(missing):
+            if not self.owns_host:
+                raise NodeSetupFailed(node=node, error_msg=DOCKER_UNUSABLE)
+            if "docker" in docker_problem:
+                node.remoter.sudo(shell_script_cmd(DOCKER_INSTALL_SCRIPT, quote="'"))
+            node.remoter.run("sudo usermod -aG docker $USER", change_context=True)
 
-                # 2. Install Docker prerequisites and basic Python
-                apt-get install -y \\
-                    curl \\
-                    unzip \\
-                    python3 \\
-                    python3-pip
-            }
-
-            # Function to install Docker and Python basics on CentOS/RHEL/Fedora
-            install_centos_pkgs() {
-                echo "Detected CentOS/RHEL system..."
-
-                # 1. Install basic python
-                yum install -y python3 python3-pip curl unzip wget
-            }
-
-            # Function to manage Pip and install libraries
-            install_python_libs() {
-                echo "Configuring Python environment..."
-
-                # Base pip command
-                PIP_CMD="pip3 install"
-                PIP_ARGS=""
-
-                # Check if current pip supports/requires --break-system-packages
-                if pip3 install --help | grep -q "break-system-packages"; then
-                    echo "PEP 668 detected: Enabling --break-system-packages flag."
-                    PIP_ARGS="--break-system-packages"
-                fi
-
-                # Install libraries (skip pip upgrade to avoid conflicts with system pip)
-                echo "Installing pyyaml and psutil..."
-                $PIP_CMD $PIP_ARGS pyyaml psutil
-
-                if [ $? -eq 0 ]; then
-                    echo "Python libraries installed successfully."
-                else
-                    echo "Failed to install Python libraries."
-                    exit 1
-                fi
-            }
-            install_docker() {
-                local max_retries=3
-                local attempt=0
-                while [ $attempt -lt $max_retries ]; do
-                    echo "Installing Docker (attempt $((attempt+1))/$max_retries)..."
-                    curl -fsSL https://get.docker.com --retry 5 --retry-max-time 300 $(curl --retry-all-errors --version >/dev/null 2>&1 && echo --retry-all-errors) -o get-docker.sh && \
-                        bash get-docker.sh && return 0
-                    attempt=$((attempt+1))
-                    echo "Docker installation failed, retrying in 10 seconds..."
-                    sleep 10
-                done
-                # Fallback for Rocky Linux: use CentOS repo (Rocky repo has no packages)
-                # See: https://github.com/docker/docker-install/pull/557
-                if . /etc/os-release && [ "$ID" = "rocky" ]; then
-                    echo "Falling back to CentOS Docker repo for Rocky Linux..."
-                    curl -fsSL https://download.docker.com/linux/centos/docker-ce.repo --retry 5 --retry-max-time 300 $(curl --retry-all-errors --version >/dev/null 2>&1 && echo --retry-all-errors) -o /etc/yum.repos.d/docker-ce.repo
-                    dnf install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin && return 0
-                fi
-                echo "Docker installation failed after $max_retries attempts."
-                exit 1
-            }
-
-            start_docker() {
-                systemctl start docker
-            }
-
-            # Main execution logic
-            if [ -f /etc/debian_version ]; then
-                install_debian_pkgs
-                install_docker
-                install_python_libs
-                start_docker
-            elif [ -f /etc/redhat-release ]; then
-                install_centos_pkgs
-                install_docker
-                install_python_libs
-                start_docker
-            else
-                echo "Unsupported Operating System. This script supports Debian/Ubuntu or CentOS/RHEL."
-                exit 1
-            fi
-        """)
-
-        node_exporter_setup = NodeExporterSetup()
-        node_exporter_setup.install(node)
-
-        node.remoter.run(cmd="sudo bash -ce '%s'" % prereqs_script)
-        node.remoter.run("sudo usermod -aG docker $USER", change_context=True)
-
-        node.remoter.run(cmd="sudo systemctl restart docker", timeout=60)
+        node.node_exporter_port = self.install_node_exporter(node)
 
         docker_hub_login(remoter=node.remoter)
+
+    @staticmethod
+    def install_node_exporter(node) -> int:
+        # The monitor's own target is its private address
+        return NodeExporterSetup().install(node, scrape_host=normalize_ipv6_url(node.private_ip_address))
+
+    def preflight_check(self, node):
+        """Fail before any image pull or container start if the host can't run the monitoring stack."""
+        docker_host_preflight(node, self.params, "monitor")
+        # A formal monitoring image may start its own stack at boot, on these same ports
+        if not self.is_formal_monitor_image:
+            ensure_monitoring_ports_free(node)
 
     def download_scylla_monitoring(self, node):
         install_script = dedent(
@@ -7857,7 +8310,7 @@ class BaseMonitorSet:
             rm -rf {self.monitor_install_path_base}
             mkdir -p {self.monitor_install_path_base}
             cd {self.monitor_install_path_base}
-            wget https://github.com/scylladb/scylla-monitoring/archive/{self.monitor_branch}.zip
+            {curl_with_retry(f"https://github.com/scylladb/scylla-monitoring/archive/{self.monitor_branch}.zip", follow_redirects=True, fail_early=True, output=f"{self.monitor_branch}.zip")}
             rm -rf ./tmp {self.monitor_install_path} 2>/dev/null
             unzip {self.monitor_branch}.zip -d ./tmp
             mv ./tmp/scylla-monitoring-{self.monitor_branch}/ {self.monitor_install_path}
@@ -7962,14 +8415,6 @@ class BaseMonitorSet:
                 templ_yaml = yaml.safe_load(output_file)
                 self.log.debug("Configs %s" % templ_yaml)
 
-            loader_targets_per_dc = {}
-            for loader in self.targets["loaders"].nodes:
-                if loader.region not in loader_targets_per_dc:
-                    loader_targets_per_dc[loader.region] = {"targets": [], "labels": {"dc": loader.region}}
-                loader_ip_addr = getattr(loader, self.DB_NODES_IP_ADDRESS) or ""
-                if loader_ip_addr:
-                    loader_targets_per_dc[loader.region]["targets"].append(f"{normalize_ipv6_url(loader_ip_addr)}:9100")
-
             def update_scrape_configs(base_scrape_configs, static_config_list, job_name="node_exporter"):
                 for i, scrape_config in enumerate(base_scrape_configs):
                     # NOTE: monitoring-4.7 expects that node export metrics are part of exactly the "node_export" job
@@ -7989,7 +8434,6 @@ class BaseMonitorSet:
                     )
 
             scrape_configs = templ_yaml["scrape_configs"]
-            update_scrape_configs(scrape_configs, list(loader_targets_per_dc.values()))
 
             if cloud_prom_bearer_token:
                 cloud_prom_path = self.params.get("cloud_prom_path")
@@ -8140,78 +8584,90 @@ class BaseMonitorSet:
         message="Waiting for reconfiguring scylla monitoring",
     )
     def reconfigure_scylla_monitoring(self):
-        scylla_targets_per_dc = {}
-        node_export_targets_per_dc = {
-            "sct-runner": {
-                "labels": {"dc": "sct-runner"},
-                "targets": [f"{normalize_ipv6_url(get_my_ip())}:9100"],
+        with self._reconfigure_lock:
+            scylla_targets_per_dc = {}
+            node_export_targets_per_dc = {
+                "sct-runner": {
+                    "labels": {"dc": "sct-runner"},
+                    "targets": [f"{normalize_ipv6_url(get_my_ip())}:9100"],
+                }
             }
-        }
-        for db_node in getattr(self.targets.get("db_cluster"), "nodes", []):
-            if db_node.region not in scylla_targets_per_dc:
-                scylla_targets_per_dc[db_node.region] = []
-            if db_node.region not in node_export_targets_per_dc:
-                node_export_targets_per_dc[db_node.region] = {"labels": {"dc": db_node.region}, "targets": []}
-            db_node_as_target = f"{normalize_ipv6_url(getattr(db_node, self.DB_NODES_IP_ADDRESS))}"
-            scylla_targets_per_dc[db_node.region].append(db_node_as_target)
+            for db_node in getattr(self.targets.get("db_cluster"), "nodes", []):
+                if db_node.region not in scylla_targets_per_dc:
+                    scylla_targets_per_dc[db_node.region] = []
+                if db_node.region not in node_export_targets_per_dc:
+                    node_export_targets_per_dc[db_node.region] = {"labels": {"dc": db_node.region}, "targets": []}
+                db_node_as_target = f"{normalize_ipv6_url(getattr(db_node, self.DB_NODES_IP_ADDRESS))}"
+                scylla_targets_per_dc[db_node.region].append(db_node_as_target)
 
-            # NOTE: DB host node metrics
-            node_export_targets_per_dc[db_node.region]["targets"].append(db_node_as_target)
-            # NOTE: DB node syslog-ng metrics
-            node_export_targets_per_dc[db_node.region]["targets"].append(
-                f"{normalize_ipv6_url(getattr(db_node, self.DB_NODES_IP_ADDRESS))}:9577"
-            )
-        # NOTE: per-dc metrics get configured like the following:
-        #       genconfig.py ... -dc dc1:192.168.1.1,192.168.1.2 -dc dc2:192.168.2.1,192.168.2.2
-        scylla_targets = ""
-        for region, targets_list in scylla_targets_per_dc.items():
-            targets = ",".join(targets_list)
-            scylla_targets += f"-dc {region}:{targets} "
+                # NOTE: DB host node metrics
+                node_export_targets_per_dc[db_node.region]["targets"].append(db_node_as_target)
+                # NOTE: DB node syslog-ng metrics
+                node_export_targets_per_dc[db_node.region]["targets"].append(
+                    f"{normalize_ipv6_url(getattr(db_node, self.DB_NODES_IP_ADDRESS))}:9577"
+                )
+            # NOTE: per-dc metrics get configured like the following:
+            #       genconfig.py ... -dc dc1:192.168.1.1,192.168.1.2 -dc dc2:192.168.2.1,192.168.2.2
+            scylla_targets = ""
+            for region, targets_list in scylla_targets_per_dc.items():
+                targets = ",".join(targets_list)
+                scylla_targets += f"-dc {region}:{targets} "
 
-        for node in self.nodes:
-            if "monitor" not in node_export_targets_per_dc:
-                node_export_targets_per_dc["monitor"] = {"labels": {"dc": "monitor"}, "targets": []}
-            node_export_targets_per_dc["monitor"]["targets"].append(
-                f"{normalize_ipv6_url(node.private_ip_address)}:9100"
-            )
-
-        for node in self.nodes:
-            node.remoter.run(
-                shell_script_cmd(f"""\
-                cd {self.monitor_install_path}
-                mkdir -p {self.monitoring_conf_dir}
-                export PATH=/usr/local/bin:$PATH  # hack to enable running on docker
-                python3 genconfig.py -s -n -d {self.monitoring_conf_dir} {scylla_targets}
-            """),
-                verbose=True,
-            )
-
-            with node._remote_yaml(
-                f"{self.monitoring_conf_dir}/node_exporter_servers.yml", sudo=False
-            ) as exporter_yaml:
-                exporter_yaml.clear()
-                for dc_data in node_export_targets_per_dc.values():
-                    exporter_yaml.append(dc_data)
-
-            if self.params.get("cloud_prom_bearer_token") or (
+            # Loaders pick their node_exporter port while the monitors set up, so their targets are written here, where
+            # every call (and the one after setup) rewrites them, rather than once in prometheus.yml
+            loader_targets_per_dc = {}
+            for loader in getattr(self.targets.get("loaders"), "nodes", []):
+                if loader_ip_addr := getattr(loader, self.DB_NODES_IP_ADDRESS):
+                    loader_targets_per_dc.setdefault(loader.region, {"labels": {"dc": loader.region}, "targets": []})[
+                        "targets"
+                    ].append(f"{normalize_ipv6_url(loader_ip_addr)}:{loader.node_exporter_port}")
+            # With cloud Prometheus the DB targets come from there, only the loaders are scraped from here
+            cloud_prometheus = self.params.get("cloud_prom_bearer_token") or (
                 self.params.get("cluster_backend") == "xcloud" and self.promproxy_config
-            ):
+            )
+
+            for node in self.nodes:
+                if "monitor" not in node_export_targets_per_dc:
+                    node_export_targets_per_dc["monitor"] = {"labels": {"dc": "monitor"}, "targets": []}
+                node_export_targets_per_dc["monitor"]["targets"].append(
+                    f"{normalize_ipv6_url(node.private_ip_address)}:{node.node_exporter_port}"
+                )
+
+            for node in self.nodes:
                 node.remoter.run(
                     shell_script_cmd(f"""\
-                    echo "targets: [] " > {self.monitoring_conf_dir}/scylla_servers.yml
-                    echo "targets: [] " > {self.monitoring_conf_dir}/node_exporter_servers.yml
+                    cd {self.monitor_install_path}
+                    mkdir -p {self.monitoring_conf_dir}
+                    export PATH=/usr/local/bin:$PATH  # hack to enable running on docker
+                    python3 genconfig.py -s -n -d {self.monitoring_conf_dir} {scylla_targets}
                 """),
                     verbose=True,
                 )
 
-            if self.params.get("scylla_rsyslog_setup"):
-                for db_node in self.targets["db_cluster"].nodes:
-                    db_node.remoter.sudo(
-                        shell_script_cmd(
-                            f"[ -f /etc/rsyslog.d/scylla.conf ] || scylla_rsyslog_setup --remote-server {node.ip_address}"
-                        ),
+                with node._remote_yaml(
+                    f"{self.monitoring_conf_dir}/node_exporter_servers.yml", sudo=False
+                ) as exporter_yaml:
+                    exporter_yaml.clear()
+                    exporter_yaml.extend(loader_targets_per_dc.values())
+                    if not cloud_prometheus:
+                        exporter_yaml.extend(node_export_targets_per_dc.values())
+
+                if cloud_prometheus:
+                    node.remoter.run(
+                        shell_script_cmd(f"""\
+                        echo "targets: [] " > {self.monitoring_conf_dir}/scylla_servers.yml
+                    """),
                         verbose=True,
                     )
+
+                if self.params.get("scylla_rsyslog_setup"):
+                    for db_node in self.targets["db_cluster"].nodes:
+                        db_node.remoter.sudo(
+                            shell_script_cmd(
+                                f"[ -f /etc/rsyslog.d/scylla.conf ] || scylla_rsyslog_setup --remote-server {node.ip_address}"
+                            ),
+                            verbose=True,
+                        )
 
     def _create_manager_prometheus_yaml(self, node):
         manager_prometheus_port = self.params.get("manager_prometheus_port")
@@ -8367,6 +8823,7 @@ class BaseMonitorSet:
     @log_run_info
     def install_scylla_monitoring(self, node):
         self.install_scylla_monitoring_prereqs(node)
+        self.preflight_check(node)
         if not self.is_formal_monitor_image:
             self.download_scylla_monitoring(node)
 
@@ -8401,9 +8858,7 @@ class BaseMonitorSet:
         node.remoter.run("bash -ce '%s'" % kill_script)
 
     def get_grafana_screenshots_from_all_monitors(self, test_start_time: Optional[float] = None) -> list[str]:
-        """
-        Take screenshot of the Grafana per-server-metrics dashboard and upload to S3
-        """
+        """Take screenshot of the Grafana per-server-metrics dashboard and upload to S3"""
         if not test_start_time:
             self.log.error("No start time for test")
             return {}
@@ -8416,16 +8871,9 @@ class BaseMonitorSet:
 
     def get_grafana_screenshots(self, node: BaseNode, test_start_time: float) -> list[str]:
         screenshot_links = []
-        grafana_extra_dashboards = []
-        if "alternator_port" in self.params:
-            grafana_extra_dashboards = [AlternatorDashboard()]
-        if self.params.get("gemini_cmd"):
-            grafana_extra_dashboards.append(GeminiDashboard())
         date_time = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
-        screenshot_collector = GrafanaScreenShot(
-            name="grafana-screenshot", test_start_time=test_start_time, extra_entities=grafana_extra_dashboards
-        )
+        screenshot_collector = GrafanaScreenShot(name="grafana-screenshot", test_start_time=test_start_time)
         screenshot_collector.set_params(self.params)
         screenshot_files = screenshot_collector.collect(node, self.logdir)
         for screenshot in screenshot_files:

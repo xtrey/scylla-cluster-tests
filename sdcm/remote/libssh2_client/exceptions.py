@@ -17,7 +17,6 @@ from ssh2.exceptions import SocketRecvError
 
 from .result import Result
 
-
 __all__ = (
     "AuthenticationException",
     "UnknownHostException",
@@ -126,9 +125,7 @@ class Failure(Exception):
         return self._repr()
 
     def _repr(self, **kwargs) -> str:
-        """
-        Return ``__repr__``-like value from inner result + any kwargs.
-        """
+        """Return ``__repr__``-like value from inner result + any kwargs."""
         # TODO: expand?
         # TODO: truncate command?
         template = "<{}: cmd={!r}{}>"

@@ -3,7 +3,7 @@
 from abc import ABC, abstractmethod
 from unittest.mock import MagicMock
 
-from sdcm.nemesis import NemesisRunner
+from sdcm.nemesis import NemesisBaseClass, NemesisRunner
 from sdcm.nemesis.registry import NemesisRegistry
 
 
@@ -94,9 +94,7 @@ class TestRunner:
 
 
 class TestBaseClass(ABC):
-    """
-    For tests purposes TestBaseClass is also a flag class
-    """
+    """For tests purposes TestBaseClass is also a flag class"""
 
     flag_a = False
     flag_b = False
@@ -115,6 +113,8 @@ class TestBaseClass(ABC):
     @abstractmethod
     def disrupt(self):
         """Disrupt method"""
+
+    description = classmethod(NemesisBaseClass.description.__func__)
 
 
 class CustomNemesisA(TestBaseClass):

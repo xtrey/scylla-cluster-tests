@@ -1,9 +1,8 @@
-"""
-Tests for get_db_tables function in sdcm.utils.common
-"""
+"""Tests for get_db_tables function in sdcm.utils.common"""
+
+from unittest.mock import MagicMock
 
 import pytest
-from unittest.mock import MagicMock
 
 from sdcm.utils.common import get_db_tables
 

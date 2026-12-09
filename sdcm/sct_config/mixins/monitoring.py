@@ -46,8 +46,12 @@ class MonitoringConfigMixin(BaseModel):
          by skipping backtrace decoding for certain types of events. Only applies when backtrace_decoding is True.""",
     )
     backtrace_stall_decoding: Boolean = SctField(
-        description="""If True, reactor stall backtraces will be decoded. If False, reactor stalls are skipped during
+        description="""If True, reactor stall and topology barrier stall backtraces will be decoded. If False, these stalls are skipped during
          backtrace decoding to reduce overhead in performance tests. Only applies when backtrace_decoding is True.""",
+    )
+    topology_barrier_stall_events: Boolean = SctField(
+        description="""If True, Scylla topology barrier stall log lines are published as TOPOLOGY_BARRIER_STALL events
+         (ERROR when held for at least 10 seconds). If False, they are dropped as generic warnings.""",
     )
     download_from_s3: list = SctField(
         description="Destination-source map of dirs/buckets to download from S3 before starting the test",
@@ -63,16 +67,15 @@ class MonitoringConfigMixin(BaseModel):
         description="Enable kernel panic detection by monitoring cloud instance console output for panic indicators. "
         "When enabled, a background thread monitors each node's console output for kernel panic patterns.",
     )
-    events_limit_in_email: int = SctField(
-        description="Maximum number of events of each severity to include in the email report.",
-    )
     grafana_screenshot_panels: list[GrafanaPanelScreenshot] = SctField(
         default=[],
-        description="Extra single-panel Grafana screenshots to capture at log-collection time, "
-        "on top of the dashboards SCT always captures. Dashboard and panel titles are both "
-        "matched as substrings, and `resolution` defaults to (1920, 4000).<br>"
+        description="Extra Grafana screenshots to capture at log-collection time, "
+        "on top of the Overview and Per Server Metrics Nemesis dashboards SCT always captures. "
+        "Omit `panel_title` to capture the whole dashboard (e.g. Alternator or Gemini). "
+        "Dashboard and panel titles are both matched as substrings, and `resolution` defaults to (1920, 4000).<br>"
         "YAML example:<br>"
         "grafana_screenshot_panels:<br>"
+        '&nbsp;&nbsp;- dashboard_title: "Gemini"<br>'
         '&nbsp;&nbsp;- dashboard_title: "Detailed"<br>'
         '&nbsp;&nbsp;&nbsp;&nbsp;panel_title: "LSA total memory"<br>'
         '&nbsp;&nbsp;- dashboard_title: "Overview"<br>'
@@ -85,9 +88,6 @@ class MonitoringConfigMixin(BaseModel):
     )
     monitor_branch: String = SctField(
         description="The port of scylla management",
-    )
-    monitor_swap_size: int = SctField(
-        description="The size of the swap file for the monitors. Its size in bytes calculated by x * 1MB",
     )
     print_kernel_callstack: Boolean = SctField(
         description="""Scylla will print kernel callstack to logs if True, otherwise, it will try and may print a message

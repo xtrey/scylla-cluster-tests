@@ -57,12 +57,12 @@ intermediate level between contributor and maintainer.
 Maintainership is earned through sustained contributions, demonstrated review
 quality, and broad knowledge of the area, and is granted by nomination and
 approval of the existing maintainers. Maintainers gain merge access, release
-authority, CI/CD configuration access, and a CODEOWNERS listing.
+authority, and CI/CD configuration access.
 
 **Nomination process (suggested, to be agreed upon by the team):**
 1. An existing maintainer nominates the candidate with a summary of contributions
 2. Other maintainers in the area review the nomination (minimum 2 approvals, no vetoes)
-3. Upon approval, access is granted and the candidate is added to CODEOWNERS and team lists
+3. Upon approval, access is granted and the candidate is added to team lists
 
 <!-- TODO: document the nomination process in more detail (where it happens, template, examples) -->
 
@@ -95,38 +95,16 @@ final call.
 - "Silence is not consent" — explicitly confirm agreement for high-impact decisions
 - Reversible decisions can move faster; irreversible ones (public APIs, data formats) need more scrutiny
 
-### 1.4 OWNERS / CODEOWNERS Files
+### 1.4 Code Ownership
 
-Code ownership determines who is automatically requested for reviews and who has
-authority over specific areas of the codebase. The current ownership map is at
-[`.github/CODEOWNERS`](../.github/CODEOWNERS).
+Request reviews manually: pick the maintainers who know the touched code, from
+the git history of the files, and add them as reviewers on the PR.
+Ownership follows expertise: the people who wrote and maintain an area review
+its PRs and decide its technical direction, within the project's overall
+architecture.
 
-**How ownership is assigned:**
-- CODEOWNERS entries map file patterns to GitHub teams or individuals
-- Ownership follows expertise — the people who wrote and maintain the code own it
-
-**What ownership means:**
-- Owners are automatically added as reviewers on PRs touching their files
-- At least one owner must approve before the PR can be merged
-- Owners are responsible for triaging issues in their area
-- Owners decide the technical direction for their area, within the project's overall architecture
-
-**Example entries** (see [`.github/CODEOWNERS`](../.github/CODEOWNERS) for the
-authoritative list — patterns can be as broad as a directory or as narrow as a
-single file):
-- `/sdcm/cluster_aws.py`, `/sdcm/provision/aws` — AWS backend
-- `/defaults` — default configuration values
-- `/sdcm/nemesis/registry` — nemesis orchestration
-
-Not every area has a CODEOWNERS entry. Some responsibilities are held by
-convention rather than by file pattern — Jenkins CI for PRs
-([`Jenkinsfile`](../Jenkinsfile), see section 4.1) is one example: changes there
-affect everyone, so they warrant a reviewer familiar with the pipeline even
-though no owner is auto-requested.
-
-**Updating ownership:** When a contributor consistently reviews and maintains an area
-but is not listed as owner, a maintainer should propose adding them. When an owner
-becomes inactive (see Succession Planning), they should be removed.
+Jenkins CI for PRs ([`Jenkinsfile`](../Jenkinsfile), see section 4.1) warrants
+a reviewer familiar with the pipeline: changes there affect everyone.
 
 ### 1.5 Succession Planning
 
@@ -135,17 +113,16 @@ these transitions gracefully to avoid stalled reviews, abandoned areas, and bus-
 risks.
 
 **Stepping down:**
-- When a maintainer steps down or becomes inactive, merge access and CODEOWNERS
-  entries are removed
+- When a maintainer steps down or becomes inactive, merge access is removed
 
 **Planned transitions:**
 - Knowledge transfer includes: undocumented context, ongoing work, known technical debt
 - A transition period with overlapping access is recommended
 
 **Bus-factor mitigation:**
-- Every area should have at least 2 owners in CODEOWNERS
-- Critical areas (CI/CD, configuration, core cluster code) should have 3+ owners
-- Regularly review CODEOWNERS for single-owner areas and prioritize finding co-owners
+- Every area should have at least 2 maintainers who know it
+- Critical areas (CI/CD, configuration, core cluster code) should have 3+ maintainers
+- Regularly review single-maintainer areas and prioritize finding co-maintainers
 
 ### 1.6 Conflict Resolution
 
@@ -195,11 +172,15 @@ Every pull request must be reviewed before merging. Reviewers should check for:
   for testing guidance. For changes that automated CI cannot cover (e.g., Jenkins
   pipeline or provisioning changes), manually triggering the affected pipelines may
   be necessary before merging
-- **Style and conventions** — see [`AGENTS.md`](../AGENTS.md) for the full style guide
+- **Style and conventions** — see the standards indexed in [`docs/INDEX.md`](INDEX.md)
 - **Security** — no credential leaks, no injection vulnerabilities, no secrets in config
   files. See section 7 (Security) for details
 - **Performance** — no unnecessary loops over large datasets, no blocking calls in async
   paths, no unmocked network calls in tests
+
+[`REVIEW.md`](../REVIEW.md) lists the three review passes: bugs and logic, security, and
+compliance. When the PR carries a spec in `docs/plans/<feature>/<change>/`, the reviewer checks
+the change against it. See [`development-flow.md`](development-flow.md).
 
 Reviewers should explain *why* something needs to change, not just request a change.
 A good review comment teaches the author something for next time.
@@ -251,7 +232,9 @@ large:
   each commit should represent a coherent step
 
 For high-impact changes, an implementation plan should define the PR breakdown
-upfront. See [`docs/plans/INSTRUCTIONS.md`](plans/INSTRUCTIONS.md).
+upfront. See [`docs/plans/INSTRUCTIONS.md`](plans/INSTRUCTIONS.md). A change that
+touches the SCT architecture can also carry an intent and a spec for the reviewers.
+See [`development-flow.md`](development-flow.md).
 
 ### 2.5 Backport Process
 
@@ -338,6 +321,12 @@ the check to catch it. The label must match one of:
 | `backport/X.Y` | Backport to a release line (e.g., `backport/2026.1`) | `branch-X.Y` |
 | `backport/perf-vX` | Backport to a performance baseline (e.g., `backport/perf-v17`) | `branch-perf-vX` |
 | `backport/manager-X.Y` | Backport to the Manager release line (e.g., `backport/manager-3.11`) | `manager-X.Y` |
+| `backport-all-live` | Backport to every live release and perf branch; CI expands it into one label per live branch, then removes it | `branch-X.Y`, `branch-perf-vX` (not `manager-X.Y` or `branch-2024.1`) |
+
+A branch is live while its plain `backport/<version>` label exists (not only
+`backport/<version>-done`). Changes every branch shares, like
+`scylladb/github-automation` updates, use `backport-all-live`; Renovate adds it
+for you. After the expansion you can remove the label of a single branch.
 
 Multiple backport labels can be applied to a single PR when a fix needs to land
 on several branches. By default the backports are created in parallel, one PR per
@@ -417,11 +406,12 @@ These stages run conditionally, triggered by **GitHub labels**:
 | **provision reuse** | `test-provision-<backend>-reuse` | Re-runs the provision test with `SCT_REUSE_CLUSTER` to verify cluster reuse |
 
 Available provision backends: `aws`, `gce`, `docker`, `azure`, `k8s-local-kind-aws`,
-`k8s-eks`, `xcloud-aws`, `xcloud-gce`, `vs-docker`, `vs-aws`, `minicloud-aws`, `minicloud-gce`.
+`k8s-eks`, `xcloud-aws`, `xcloud-gce`, `vs-docker`, `vs-aws`, `minicloud-aws`, `minicloud-gce`,
+`minicloud-azure`.
 
-`test-provision-minicloud-aws` and `test-provision-minicloud-gce` run the AMI and GCE image
-artifacts tests against [minicloud](minicloud.md) on an sct-runner. They have no `-reuse`
-variant. Renovate adds both labels to minicloud image bumps.
+`test-provision-minicloud-aws`, `test-provision-minicloud-gce` and `test-provision-minicloud-azure`
+run the AMI, GCE image and Azure image artifacts tests against [minicloud](minicloud.md) on an
+sct-runner. They have no `-reuse` variant. Renovate adds all three labels to minicloud image bumps.
 
 `test-artifacts` runs the AMI (aws), CentOS 9 and Ubuntu 22.04 (gce) artifacts tests, the same
 as `jenkins-pipelines/oss/artifacts/artifacts-{ami,centos9,ubuntu2204}.jenkinsfile`, each
@@ -436,17 +426,15 @@ with the PR workflow and reduced Jenkins dependency.
 
 | Workflow | Trigger | Purpose |
 |----------|---------|---------|
-| [`pr-require-backport-label`](../.github/workflows/pr-require-backport-label.yaml) | Non-draft PR open/label/sync on `master` | Checks that the PR has a `backport/*` label |
+| [`pr-require-backport-label`](../.github/workflows/pr-require-backport-label.yaml) | Non-draft PR open/label/sync on `master` | Expands `backport-all-live`, then checks that the PR has a `backport/*` label |
 | [`call_backport_with_jira`](../.github/workflows/call_backport_with_jira.yaml) | Push to a stable branch; `backport/*` label added | Creates backport PRs and Jira sub-tasks via the shared reusable workflow |
 | [`add-label-when-promoted`](../.github/workflows/add-label-when-promoted.yaml) | Push to `master`/`branch-*`/`manager-*`; `backport/*` label added | Legacy in-repo auto-backport — superseded by `call_backport_with_jira` (see section 3.3) |
 | [`auto_assign`](../.github/workflows/auto_assign.yaml) | PR/issue opened | Auto-assigns the author to their PR/issue |
 | [`claude`](../.github/workflows/claude.yml) | `@claude` mention in comments/issues | Triggers Claude AI agent for code tasks |
-| [`ai-assisted-label`](../.github/workflows/ai-assisted-label.yaml) | PR open/sync | Labels PRs that contain AI-assistance markers as `ai-assisted` |
 | [`skill-review`](../.github/workflows/skill-review.yml) | PR touching `skills/**` | Reviews skill definitions for quality |
 | [`call_jira_sync`](../.github/workflows/call_jira_sync.yml) | PR events | Syncs PR status to Jira tickets |
 | [`build-docker-image`](../.github/workflows/build-docker-image.yaml) | `New Hydra Version` label | Builds and pushes a new Hydra Docker image |
 | [`test-hydra-macos`](../.github/workflows/test-hydra-macos.yaml) | `test-macos` label | Tests Hydra on macOS runners |
-| [`update-git-blame-ignore-revs`](../.github/workflows/update-git-blame-ignore-revs.yaml) | `Formatting` label | Adds formatting commits to `.git-blame-ignore-revs` |
 | [`stale`](../.github/workflows/stale.yml) | Daily cron | Marks issues stale after 2 years, PRs after 1 year |
 | [`cache-issues`](../.github/workflows/cache-issues.yaml) | Every 2 hours | Caches issue/PR data to S3 for cross-repo analysis |
 
@@ -456,14 +444,39 @@ SCT integrates AI agents into the CI workflow for code review and task execution
 See also section 2.1 for review expectations that apply to both human and AI
 reviewers.
 
-**Automated code review** — PRs are reviewed automatically by CodeRabbit and
-GitHub Copilot. CodeRabbit is configured in [`.coderabbit.yaml`](../.coderabbit.yaml),
-which skips backport PRs and anything labeled `skip-review`. These reviews
-supplement, but do not replace, human review: treat bot findings as suggestions to
-verify against the code, not as rulings.
+**AI code review** — four AI reviewers can review a PR: CodeRabbit, Qodo,
+GitHub Copilot, and Claude. Each one follows [`REVIEW.md`](../REVIEW.md) and the standards in
+[`docs/standards/`](standards/); their configuration holds no rules of its own.
+CodeRabbit and Qodo review each non-draft, non-backport PR to `master` once,
+when it opens or leaves draft. They do not review new commits. Claude and
+Copilot run on request. On the same PRs, a bot posts these commands once:
+
+| Reviewer | How to request (again) | Configuration |
+|----------|----------------|---------------|
+| CodeRabbit | Comment `@coderabbitai review` (incremental) or `@coderabbitai full review` | [`.coderabbit.yaml`](../.coderabbit.yaml) |
+| Qodo | Comment `/agentic_review` | [`.pr_agent.toml`](../.pr_agent.toml) |
+| Copilot | Reviewers menu → Copilot, or `gh pr edit <number> --add-reviewer @copilot` | Reads `REVIEW.md` and `AGENTS.md` directly |
+| Claude | Comment `@claude review` (org members) | [`claude-review.yml`](../.github/workflows/claude-review.yml), with the `code-review` skill |
+
+To silence the automatic reviews, add the `skip-review` label before the PR
+opens, or while it is a draft. That PR then gets no automatic review and no
+how-to comment. On an open PR, comment `@coderabbitai pause` to stop CodeRabbit.
+The automatic reviews are a trial: after it, only the reviewer that authors act
+on most stays automatic. The design and the selection data are in
+[`docs/plans/ai-tooling/review-tools/spec.md`](plans/ai-tooling/review-tools/spec.md).
+These reviews supplement, but do not replace, human review: treat bot findings as
+suggestions to verify against the code, not as rulings.
+
+To run a reviewer on your machine before you push, or without a PR comment,
+follow the [`running-ai-reviewers`](../skills/running-ai-reviewers/SKILL.md) skill.
+It runs Claude (the `code-review` skill, with your Claude team login) or the
+CodeRabbit CLI (GitHub login; reviews count against the scylladb plan) with the
+same `REVIEW.md`, and posts nothing.
+Qodo and Copilot run only on the PR; for a branch without one, open a draft PR.
 
 **On-demand task execution** — mentioning `@claude` in a PR comment or issue
-triggers the [`claude`](../.github/workflows/claude.yml) workflow. This is
+triggers the [`claude`](../.github/workflows/claude.yml) workflow, except a
+comment that starts with `@claude review`, which requests a review (see above). This is
 restricted to org members and collaborators. Claude can:
 - Implement code changes and push commits
 - Fix backport conflicts
@@ -489,7 +502,6 @@ PR metadata.
 | **Provision tests** | `test-provision`, `test-provision-<backend>`, `test-provision-<backend>-reuse` | Trigger backend-specific provision tests |
 | **Integration** | `test-integration` | Trigger integration test suite |
 | **Docker image** | `New Hydra Version` | Build and push a new Hydra Docker image |
-| **Formatting** | `Formatting` | Auto-update `.git-blame-ignore-revs` |
 | **macOS** | `test-macos` | Trigger macOS Hydra test |
 | **Backport status** | `conflicts` | Added to backport PRs with cherry-pick conflicts |
 | **Stale** | `no-issue-activity`, `no-pr-activity` | Auto-applied by the stale bot |

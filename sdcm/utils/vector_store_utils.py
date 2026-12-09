@@ -12,7 +12,6 @@
 # Copyright (c) 2025 ScyllaDB
 
 import logging
-from functools import cached_property
 
 from sdcm.reporting.tooling_reporter import VectorStoreVersionReporter
 from sdcm.utils.vector_store_client import VectorStoreClient
@@ -20,6 +19,33 @@ from sdcm.utils.vector_store_client import VectorStoreClient
 LOGGER = logging.getLogger(__name__)
 
 VECTOR_STORE_SERVICE_LEVEL_NAME = "vector_store_sl"
+
+
+# Fallbacks for a source build. Applied here rather than as schema defaults in
+# 'defaults/test_default.yaml' on purpose: source mode is inferred from either
+# 'vector_store_source_repo' or 'vector_store_source_ref' being set, so both have to stay
+# empty by default for that check to work. Giving 'vector_store_source_repo' a non-empty
+# schema default would make every run look like a source build.
+DEFAULT_VECTOR_STORE_SOURCE_REPO = "https://github.com/scylladb/vector-store.git"
+DEFAULT_VECTOR_STORE_SOURCE_REF = "master"
+
+
+def is_vector_store_source_build(params) -> bool:
+    """True if vector-store should be built from source instead of taken from a prebuilt AMI.
+
+    Deliberately checks *both* params: a repo on its own is a complete request ("build this
+    fork's default branch"), so keying off the ref alone would silently ignore it and
+    provision from the AMI instead.
+    """
+    return bool(params.get("vector_store_source_repo") or params.get("vector_store_source_ref"))
+
+
+def resolve_vector_store_source(params) -> tuple[str, str]:
+    """Return the (repo, ref) to build, applying the defaults for whichever half was omitted."""
+    return (
+        params.get("vector_store_source_repo") or DEFAULT_VECTOR_STORE_SOURCE_REPO,
+        params.get("vector_store_source_ref") or DEFAULT_VECTOR_STORE_SOURCE_REF,
+    )
 
 
 class VectorStoreNodeMixin:
@@ -43,11 +69,29 @@ class VectorStoreNodeMixin:
             self._vector_store_client = VectorStoreClient(self.vector_store_uri)
         return self._vector_store_client
 
-    @cached_property
+    def get_vector_store_source_build_info(self) -> tuple[str, str]:
+        """Return the '(sha, ref)' vector-store on this node was built from, or ('', '').
+
+        Only the aws backend can build from source (see is_vector_store_source_build); the other
+        backends always run a prebuilt image, so they have nothing to report.
+        """
+        return "", ""
+
+    def get_vector_store_build(self) -> tuple[int | None, str]:
+        """Return '(Unix time, revision)' of the vector-store build on this node, or '(None, "")'."""
+        return None, ""
+
+    @property
     def vector_store_uri(self) -> str:
         """Get Vector Store URI"""
         ip = self.public_ip_address if self.test_config.IP_SSH_CONNECTIONS == "public" else self.private_ip_address
         return f"http://{ip}:{self.parent_cluster.params.get('vector_store_port')}"
+
+    def reset_vector_store_client(self) -> None:
+        """Drop the cached Vector Store API client, so that the next access connects to the current URI."""
+        if self._vector_store_client is not None:
+            self._vector_store_client.close()
+            self._vector_store_client = None
 
     @property
     def scylla_uri(self) -> str:
@@ -152,9 +196,22 @@ class VectorStoreClusterMixin:
         """Submit Vector Store version to Argus."""
         if not self.nodes:
             return
+        node = self.nodes[0]
         try:
+            # Reading the build info runs a command on the node, so it belongs inside the guard:
+            # reporting the version is best-effort and must never fail cluster init.
+            source_repo, source_sha, source_ref = "", "", ""
+            if is_vector_store_source_build(self.params):
+                source_repo, _ = resolve_vector_store_source(self.params)
+                source_sha, source_ref = node.get_vector_store_source_build_info()
+                if not source_sha:
+                    LOGGER.warning("No source-build marker on %s: Argus records its version only", node.name)
             VectorStoreVersionReporter(
-                self.nodes[0].get_vector_store_api_client(), self.test_config.argus_client()
+                node.get_vector_store_api_client(),
+                self.test_config.argus_client(),
+                source_repo=source_repo,
+                source_sha=source_sha,
+                source_ref=source_ref,
             ).report()
         except Exception:  # noqa: BLE001
             LOGGER.warning("Error submitting vector store version, VS package won't show in Argus.", exc_info=True)

@@ -2,21 +2,22 @@ import os.path
 import random
 import re
 from collections import namedtuple
-from typing import Any, List, Iterable
+from typing import Any, Iterable, List
 
 from sdcm.keystore import KeyStore
 from sdcm.remote import LocalCmdRunner
-from sdcm.utils.common import remote_get_file, LOGGER, RemoteTemporaryFolder
+from sdcm.utils.adaptive_timeouts import Operations, adaptive_timeout
+from sdcm.utils.common import LOGGER, RemoteTemporaryFolder, remote_get_file
 from sdcm.utils.decorators import timeout as timeout_decor
-from sdcm.utils.sstable.load_inventory import (
-    TestDataInventory,
-    BIG_SSTABLE_COLUMN_1_DATA,
-    COLUMN_1_DATA,
-    MULTI_NODE_DATA,
-    BIG_SSTABLE_MULTI_COLUMNS_DATA,
-    MULTI_COLUMNS_DATA,
-)
 from sdcm.utils.node import RequestMethods, build_node_api_command
+from sdcm.utils.sstable.load_inventory import (
+    BIG_SSTABLE_COLUMN_1_DATA,
+    BIG_SSTABLE_MULTI_COLUMNS_DATA,
+    COLUMN_1_DATA,
+    MULTI_COLUMNS_DATA,
+    MULTI_NODE_DATA,
+    TestDataInventory,
+)
 from sdcm.wait import wait_for_log_lines
 
 LOCAL_CMD_RUNNER = LocalCmdRunner()
@@ -149,7 +150,7 @@ class SstableLoadUtils:
         start_timeout=60,
         end_timeout=600,
     ):
-        """runs load and stream using API request and waits for it to finish"""
+        """Runs load and stream using API request and waits for it to finish"""
         with wait_for_log_lines(
             node,
             start_line_patterns=[cls.LOAD_AND_STREAM_RUN_EXPR],
@@ -166,14 +167,20 @@ class SstableLoadUtils:
             node.remoter.run(load_api_cmd)
 
     @staticmethod
-    def run_refresh(node, test_data: namedtuple, keyspace_name: str = "keyspace_refresh") -> Iterable[str]:
+    def run_refresh(
+        node, test_data: namedtuple, keyspace_name: str = "keyspace_refresh", timeout: int = 3600
+    ) -> Iterable[str]:
         LOGGER.debug("Loading %s keys to %s by refresh", test_data.keys_num, node.name)
         # Resharding of the loaded sstable files is performed before they are moved from upload to the main folder.
         # So we need to validate that resharded files are placed in the "upload" folder before moving.
         # Find the compaction output that reported about the resharding
 
         system_log_follower = node.follow_system_log(patterns=[r"Resharded.*"])
-        node.run_nodetool(sub_cmd="refresh", args=f"-- {keyspace_name} standard1")
+        # With tablets, refresh is a load-and-stream, which waits until no topology operation is running.
+        # A tablet repair or migration that never ends makes it wait forever, so don't wait without a limit.
+        # Don't retry on timeout either: the refresh keeps running in Scylla and a new one would be rejected.
+        with adaptive_timeout(Operations.REFRESH, node, timeout=timeout) as refresh_timeout:
+            node.run_nodetool(sub_cmd="refresh", args=f"-- {keyspace_name} standard1", timeout=refresh_timeout, retry=0)
         return system_log_follower
 
     @staticmethod

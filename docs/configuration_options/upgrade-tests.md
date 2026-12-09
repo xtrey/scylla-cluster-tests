@@ -84,6 +84,17 @@ Assign new upgrade version, use it to upgrade to specific minor release. eg: 3.0
 **type:** str (appendable)
 
 
+<a id="keep_stress_alive_during_upgrade"></a>
+
+## **keep_stress_alive_during_upgrade** / SCT_KEEP_STRESS_ALIVE_DURING_UPGRADE
+
+Relaunch a during-upgrade stress command that ends before the last node is upgraded, in 5-minute passes. Only test_rolling_upgrade and test_generic_cluster_upgrade honor it
+
+**default:** False
+
+**type:** bool
+
+
 <a id="num_nodes_to_rollback"></a>
 
 ## **num_nodes_to_rollback** / SCT_NUM_NODES_TO_ROLLBACK
@@ -181,17 +192,6 @@ Whether to upgrade sstables as part of upgrade_node or not
 **default:** N/A
 
 **type:** bool
-
-
-<a id="verify_data_after_entire_test"></a>
-
-## **verify_data_after_entire_test** / SCT_VERIFY_DATA_AFTER_ENTIRE_TEST
-
-Stress command to verify data integrity after the entire test.
-
-**default:** N/A
-
-**type:** str | list[str] → list[str] (appendable)
 
 
 <a id="verify_stress_after_cluster_upgrade"></a>

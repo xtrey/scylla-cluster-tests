@@ -41,29 +41,77 @@ are separate hydra invocations that all need to reach the same live endpoint.
 
 `configurations/minicloud.yaml` is **mandatory** for every minicloud run - layer it after the
 test-case yaml. It is the single delivery mechanism for the params the emulator requires:
-KMS off (minicloud implements no KMS endpoint), `instance_provision: on_demand` (no spot
+KMS off by default (any backend may opt in, see below), `instance_provision: on_demand` (no spot
 market), `ip_ssh_connections: private` (guests live on the host's userspace switch),
-`force_run_iotune: false`, AZ/region fallbacks off, kernel-panic checker off, and
-`developer_mode: true` via `append_scylla_yaml`. `preflight_check()` fails fast with the exact
+shipped IO properties instead of iotune, AZ/region fallbacks off, and kernel-panic checker off.
+Scylla runs in production mode: the shipped IO properties satisfy its IO check, and each shard
+needs at least 1 GiB: (`minicloud_lightweight_memory` - ~1.7 GiB) / `minicloud_lightweight_vcpus`.
+The preflight refuses a db guest below that.
+`preflight_check()` fails fast with the exact
 missing values when the overlay is not in the config list. Env exports cannot substitute for
 it: `SCT_*` variables set after `SCTConfiguration` is built never reach params.
+
+On a minicloud guest, iotune measures the host page cache instead of a disk, so results vary from
+tens of MiB/s to several GiB/s between nodes, and Scylla throttles a slow node for the whole run.
+SCT therefore adds `--no-io-setup` to `scylla_setup` on every minicloud guest (`force_run_iotune`
+cannot do this: it only controls SCT own extra iotune call). The overlay ships
+`configurations/minicloud/scylla.d/io.conf` and `io_properties.yaml` instead, through
+`scylla_d_overrides_files`. `io_properties.yaml` holds one measured figure for the whole host,
+because the guests share the host drive: at node setup SCT gives each db guest
+`(1 - minicloud_io_properties_margin) / <db guests of the run>` of it, and treats any other
+`io_properties.yaml` in the list the same way. Image-based runs get the same files. Nonroot
+installs and extra data volumes still run iotune.
+
+To ship your own `scylla.d` files, set `scylla_d_overrides_files` in a layer after
+`configurations/minicloud.yaml` and include the two minicloud files: a later layer replaces the
+whole list.
 
 Params (defaults in `defaults/test_default.yaml`, reference in
 [configuration_options](./configuration_options.md)):
 
 - `stress_image.minicloud` - image reference; the default tag lives in
   `defaults/docker_images/minicloud/values_minicloud.yaml` so renovate bumps it.
-- `minicloud_lightweight` (default `true`) - every guest gets 1 vCPU and a fixed amount of RAM,
-  ignoring the instance type the test asked for. SCT still validates and reports the requested
+- `minicloud_lightweight` (default `true`) - every guest gets a fixed number of vCPUs and amount
+  of RAM for its role (db, loader or monitor), ignoring the instance type the test asked for. SCT still validates and reports the requested
   type, so keep it realistic in the yaml.
-- `minicloud_lightweight_memory` (default `4GiB`) - per-guest RAM. Scylla needs >1 GiB per shard
-  on top of the ~1.7 GiB it reserves for the guest OS, so anything under ~3 GiB fails to boot
-  with "memory per shard too low".
+- `minicloud_lightweight_memory` (default `4GiB`) - RAM per db guest (zero-token, oracle and
+  vector-store guests included). Scylla needs 1 GiB per shard on top of the ~1.7 GiB it reserves
+  for the guest OS, so anything under ~1.7 GiB + 1 GiB × `minicloud_lightweight_vcpus` (~3 GiB at
+  the default 1 vCPU) fails to boot with "memory per shard too low".
+- `minicloud_lightweight_memory_loader` / `_monitor` (default `2GiB`) and
+  `minicloud_lightweight_vcpus_loader` / `_monitor` (default `1`) - loader and monitor sizes.
+  Empty means the db size (`minicloud_lightweight_memory` / `minicloud_lightweight_vcpus`).
+  minicloud matches these sizes on the guest's `NodeType` tag, so they need a minicloud image
+  with tag-matched lightweight ceilings. An older image rejects them at start with
+  `unknown instance type 'NodeType'`; set the four options empty to run one. With `use_mgmt` on,
+  the monitor gets the db size whatever its own options say: Scylla Manager keeps its data in a
+  local Scylla on the monitor, and that Scylla does not start in 2GiB.
+- `minicloud_scylla_overcommitted_cpu` (default `true`) - scylla-server runs with
+  `--idle-poll-time-us 0 --poll-aio 0` on every db guest, see
+  [Reactor polling on shared host CPUs](#reactor-polling-on-shared-host-cpus).
+- `minicloud_io_properties_margin` (default `0.05`) - fraction of the `io_properties.yaml` figures
+  kept for the loader, the monitor and the host; the rest is split between the db guests. Must be
+  at least 0 and below 1, or the configuration fails to load.
 
-S3 passthrough buckets (keystore, job artifacts, `downloads.scylladb.com`) are configured via
+S3 passthrough buckets (keystore, job artifacts, `downloads.scylladb.com`, test sstables) are configured via
 `minicloud_s3_passthrough_buckets`; this is why minicloud runs still need the
 `qa-aws-secret-*` credentials. Every knob is a documented `minicloud_*` config option with its
 automatic `SCT_*` env form - the code reads no bare `MINICLOUD_*` environment variables.
+
+minicloud signs its HTTPS endpoints with its own CA, so `node_setup()` installs that CA on
+every node. Temporary until minicloud injects it itself.
+
+minicloud serves all other buckets from its local S3 store, without checking credentials; the
+minicloud image must include it. SCT starts minicloud with `--intercept-s3`, so the guest DNS
+points S3 names at minicloud and nodes reach all buckets by their usual names, over HTTPS with
+the minicloud CA. A real bucket that nodes read must be on `minicloud_s3_passthrough_buckets`,
+or it answers `NoSuchBucket`.
+
+Manager backups go to the local store with the usual AWS agent config. DB nodes launch with
+`aws_instance_profile_name_db`, so IMDS gives the agent dummy credentials, and region setup
+(`AwsRegion.configure()`) creates the default `manager-backup-tests-{region}` bucket in every
+prepared region. Keep that bucket off `minicloud_s3_passthrough_buckets`, or the backups go to
+the real bucket.
 
 GCE runs on qcow2-backed disks with no NVMe passthrough - cap local SSDs in the run's config
 (e.g. `gce_n_local_ssd_disk_db: 1`) when the test-case yaml asks for more.
@@ -73,13 +121,27 @@ GCE runs on qcow2-backed disks with no NVMe passthrough - cap local SSDs in the 
 The whole test must fit in the host's free RAM:
 
 ```
-(n_db_nodes + n_loaders + n_monitor_nodes) x minicloud_lightweight_memory + ~2 GiB host headroom
+  db guests x minicloud_lightweight_memory
++ n_loaders x minicloud_lightweight_memory_loader
++ n_monitor_nodes x minicloud_lightweight_memory_monitor
++ 2 GiB + 1 GiB per guest host headroom
 ```
+
+where db guests are `n_db_nodes` plus the zero-token, vector-store and (for the mixed db types)
+oracle nodes, counted at their peak: `cluster_target_size` when the test grows the cluster, plus
+`nemesis_add_node_cnt` for each nemesis thread whose selection can hold a `disruptive` nemesis
+(every nemesis that adds nodes is disruptive). A run whose nemeses add no node sets
+`nemesis_add_node_cnt: 0`. This count applies to fixed sizes too.
 
 `preflight_check(params=...)` enforces exactly this before the container starts and prints the
 arithmetic when it fails. Without the check, an oversized test dies mid-run as a cgroup OOM kill
 (container exit 137) that takes every VM with it and surfaces as a wall of SSH timeouts far from
 the cause. `n_db_nodes` is a multi-DC list (`[3, 3]`), and is summed.
+
+The loader and monitor sizes reach minicloud as `NodeType=loader=<size>` and
+`NodeType=monitor=<size>` entries, so they apply only to guests created with that tag. A loader or
+monitor showing `memory_rule=plain` in the `lightweight ceilings applied` lines of `minicloud.log`
+was created without its tag: it got the db size, and the preflight under-counted it.
 
 On the Jenkins pipelines the gate runs again in `run-test`, after `provision-resources` has
 launched the guests. By then `MemAvailable` no longer includes the memory those guests use, so
@@ -91,6 +153,43 @@ The arithmetic is deliberately conservative. `minicloud_skip_memory_check: true`
 `SCT_MINICLOUD_SKIP_MEMORY_CHECK=true`) disables the
 gate for development on a machine you know can handle the workload - at the price of the
 exit-137 failure mode above if you were wrong.
+
+#### Sizes derived from the host
+
+`minicloud_lightweight_memory`, `minicloud_lightweight_vcpus`,
+`minicloud_lightweight_vcpus_loader` and `minicloud_lightweight_memory_loader` accept `auto`. SCT
+then sizes them from the host, with the guests counted at their peak as above. A number still sets
+the size explicitly.
+
+- db guest memory: the largest whole GiB, from `minicloud_auto_memory_max` (6GiB by default) down to
+  the smallest size that gives each Scylla shard 1GiB (4GiB at 2 vCPUs), for which the guests, the
+  gate headroom and a 2GiB margin fit the budget. The margin keeps 2GiB of the host free and lets the
+  gate pass again after provisioning. If the smallest size does not fit, the start fails and prints
+  the numbers. A job for big hosts can raise `minicloud_auto_memory_max`; the default keeps runs on
+  different hosts comparable and leaves a laptop room for the desktop.
+- db guest vCPUs: the most, from `minicloud_auto_vcpus_max` (2 by default) down to 2, for which the
+  db guests, the monitor and the loader (2 vCPUs if it is `auto`) fit the host threads and the
+  memory still gives each shard 1GiB. More vCPUs raise the memory floor (6GiB at 4 vCPUs).
+- loader memory: after the db guests (sized with the loader at 2GiB), the largest of 4GiB, 3GiB
+  and 2GiB that still fits the budget.
+- loader vCPUs: 2 to 4, from the host threads left after the db guests and the monitor, and at
+  most 1 per GiB of loader memory. A cassandra-stress JVM takes a 512MiB heap or more, and its
+  native memory grows with the vCPUs: in the 6-node rolling upgrade, two of them ran out of a 2GiB
+  loader at 3 and 4 vCPUs.
+
+With `minicloud_container_cpus` set, the host threads are that number, rounded down.
+
+With `minicloud_skip_memory_check: true`, `auto` does not measure the host memory: the db guests
+get the per-shard floor and an `auto` loader 2GiB.
+
+SCT sizes once, when minicloud starts (in `start-minicloud`, the test process, or
+`provision-resources`). It writes the host figures and the sizes to `sizing.json` in
+`minicloud_state_dir`. Later stages read the sizes from the running minicloud command line, so
+they do not restart it. To size again, stop minicloud. The test process logs the sizes as an
+`InfoEvent` and stores them in the Argus table "Minicloud host sizing".
+
+Jobs that pass `unified_package` or a vector-store count as a job parameter use explicit sizes:
+`start-minicloud` does not see those exports, so it would size for too few guests.
 
 ## Container lifecycle
 
@@ -122,8 +221,9 @@ exit-137 failure mode above if you were wrong.
 
 ## What minicloud does not implement
 
-- **KMS** (AWS or GCP) - hence `enterprise_disable_kms: true` in the overlay. When minicloud
-  grows KMS support, only the overlay changes; no pipeline knows about KMS.
+- **KMS by default** - the overlay keeps KMS off on every backend. minicloud emulates AWS KMS,
+  GCP Cloud KMS and Azure Key Vault, so a run may opt in with `SCT_ENTERPRISE_DISABLE_KMS=false`.
+  No pipeline knows about KMS.
 - **Spot** - `instance_provision` must stay `on_demand`.
 - **Local SSDs / NVMe passthrough** - guests get qcow2-backed disks.
 - Anything not in the emulated API surface fails closed with an explicit error rather than
@@ -160,6 +260,41 @@ does the same work in `sdcm/utils/minicloud/networking.py`.
 If you configure networking with a boot-time unit, that unit must include:
 `firewall-cmd --zone=trusted --change-interface=minicloud0`.
 
+### Running on macOS
+
+Docker on macOS cannot give a container access to Hypervisor.framework (HVF). On macOS, SCT
+starts the native `minicloud` binary as a host process instead of the container. The process keeps
+its PID in `~/.cache/minicloud/minicloud.pid` and writes its log to
+`~/.cache/minicloud/minicloud-native.log`.
+
+1. Install QEMU and minicloud with Homebrew:
+   ```bash
+   brew install qemu
+   brew tap scylladb/minicloud https://github.com/scylladb/minicloud
+   brew install --HEAD minicloud
+   ```
+   Do not start the `brew services` minicloud. SCT cannot check or stop a minicloud that it did not
+   start, so the run stops when that service holds the port.
+2. Install the `minicloud-tund` helper one time. It holds the `utun` device and the routes to the
+   guests:
+   ```bash
+   sudo MINICLOUD_VPC_ROUTES=10.160.0.0/11,172.31.0.0/16 "$(brew --prefix)/bin/minicloud-setup.sh" \
+     --tund "$(brew --prefix)/bin/minicloud-tund"
+   ```
+   The helper listens on `/var/run/minicloud-tund.sock`. Set `MINICLOUD_TUND_SOCKET` to use a
+   different path.
+3. Run the test in direct mode:
+   ```bash
+   SCT_SCYLLA_VERSION=2026.1 scripts/run-minicloud-test.sh -f provision -m direct
+   ```
+
+On macOS, `scripts/run-minicloud-test.sh` accepts only `-m direct`, because the native minicloud and
+its `utun` device are on the host, outside the hydra container. minicloud uses port 5050 on macOS,
+because AirPlay Receiver holds port 5000. The script also layers `configurations/minicloud/arm64.yaml`
+and `configurations/minicloud/macos.yaml`. The first selects arm64 instance types and removes the
+monitor node, and the second turns off guest memory locking. An arm64 host supports only the `aws`
+backend. The memory preflight reads the free and inactive pages from `vm_stat`.
+
 ### Guest network ranges
 
 The emulated guest networks deliberately do NOT share CIDRs with any real cloud network, and
@@ -181,8 +316,8 @@ always does - where an equal emulated CIDR sends guest traffic out `eth0` instea
 and a `10/8` route black-holes the QA infra (Argus, argus-proxy). A host still carrying the
 old blanket route is reconfigured on the next start; an image whose setup script predates the
 override fails the start with an upgrade message rather than 20 minutes later as Argus
-connect-timeouts. Constants: `MINICLOUD_REGION_INDEX_OFFSET`, `MINICLOUD_GCE_*`,
-`MINICLOUD_HOST_VPC_ROUTES` in `sdcm/utils/minicloud/config.py`.
+connect-timeouts. Constants: `MINICLOUD_REGION_INDEX_OFFSET`, `MINICLOUD_GCE_*`, `MINICLOUD_AZURE_*`,
+`MINICLOUD_HOST_VPC_ROUTES` in `sdcm/utils/minicloud/addressing.py`.
 
 ```bash
 # start the container and prepare regions (keep_alive - survives across hydra invocations)
@@ -195,7 +330,7 @@ export SCT_MINICLOUD_ENDPOINT_URL=http://localhost:5000
 
 `scripts/run-minicloud-test.sh` is the single local entry point - it starts the container via
 `sct.py start-minicloud` and runs the chosen flavor (`-f ami|repo|provision|upgrade`) on the chosen
-backend (`-b aws|gce`), directly or through hydra (`-m direct|hydra`), layering
+backend (`-b aws|gce|azure`), directly or through hydra (`-m direct|hydra`), layering
 `configurations/minicloud.yaml` for you.
 
 The `upgrade` flavor runs `upgrade_test.UpgradeTest.test_rolling_upgrade` - the same test the
@@ -213,9 +348,9 @@ script fails on that up front rather than after provisioning a cluster. The prod
 `configurations/minicloud/rolling-upgrade.yaml` on top of it: 3 db nodes (the floor for keeping
 quorum with one node down at a time), 1 loader, 1 monitor - the monitor is load-bearing, because the
 test queries Prometheus to confirm the write workload landed before it starts upgrading - and every
-workload cut to what a 1-vCPU guest can serve. That is 5 guests x `minicloud_lightweight_memory`
-= 20GiB plus host headroom, so raise the per-guest memory only if the host has room for 5x the
-increase.
+workload cut to what a 1-vCPU guest can serve. That is 3 db x `minicloud_lightweight_memory`
+(4GiB) + 2GiB for the loader + 2GiB for the monitor = 16GiB plus host headroom, so raise the db
+memory only if the host has room for 3x the increase.
 
 It is an overlay rather than a separate test-case copy on purpose: `test_rolling_upgrade` reads a
 dozen stress params, and a copy would silently miss any new one the real test-case grows. Passing
@@ -231,13 +366,13 @@ SCT_SCYLLA_VERSION=2026.2 scripts/run-minicloud-test.sh -f scale
 ```
 
 **What survives the shrink is the shape of the test, not the scale.** Production is 15 db nodes
-growing to 25 - 28 guests x `minicloud_lightweight_memory` = 112GiB at the peak, which no single
-host has. `configurations/minicloud/scale-cluster.yaml` cuts that to 3 -> 4 nodes and sizes the load
+growing to 25 - 25 db x 4GiB plus 2 loaders and a monitor at 2GiB = 106GiB at the peak, which no
+single host has. `configurations/minicloud/scale-cluster.yaml` cuts that to 3 -> 4 nodes and sizes the load
 down to what a 1-vCPU guest can serve, keeping what the test exists for: the add-node path
 (bootstrap, streaming, monitoring reconfigured per node) under load, with a nemesis once the target
 size is reached. It tells you nothing about behaviour at scale, so do not read performance or
 scalability conclusions off a local run. Grow further on a bigger host with `SCT_N_DB_NODES` /
-`SCT_CLUSTER_TARGET_SIZE` - every added node costs another `minicloud_lightweight_memory`.
+`SCT_CLUSTER_TARGET_SIZE` - every added db node costs another `minicloud_lightweight_memory`.
 
 One trap worth knowing if you tune that overlay: `test_grow_x_to_y` does **not** read the base
 test-case's `stress_cmd` or `prepare_write_cmd`, and `run_fullscan` is only wired up in
@@ -252,17 +387,108 @@ node nobody accounted for.
 `scripts/run-minicloud-clean-resources.sh` is a local-dev convenience only - the pipelines use
 the regular `clean-resources` path.
 
+### The Azure backend
+
+Prerequisites:
+
+- KeyStore `azure.json` holds a service principal that can create resource groups and accept
+  marketplace terms.
+- With a pinned marketplace URN, the marketplace terms for that Scylla offer are accepted. If SCT
+  cannot accept them, an admin does it once. A released `scylla_version` needs no terms.
+- The host prerequisites in [Running locally](#running-locally).
+
+Run:
+
+```bash
+SCT_SCYLLA_VERSION=2026.1 scripts/run-minicloud-test.sh -f ami -b azure
+# or pin a marketplace URN
+SCT_AZURE_IMAGE_DB=scylladb1631195365807:scylladb-enterprise-vm:scylla-enterprise-vm:2026.3.3 \
+  scripts/run-minicloud-test.sh -f ami -b azure
+```
+
+`./docker/env/hydra.sh start-minicloud -b azure` only starts the container. The script and the
+Azure jobs layer `configurations/minicloud.yaml` and then `configurations/minicloud/azure.yaml`
+after the test-case.
+
+Credentials:
+
+- The real service principal is used only to check the token against Entra ID at start, to create
+  the scratch resource group `sct-minicloud-scratch` in eastus, and to download images inside the
+  container.
+- It reaches the container through the 0600 file `<state_dir>/azure-credentials.env`
+  (`--env-file`), never through SCT's environment or argv.
+- SCT talks to the emulator with a dummy identity: `minicloud` as client id and secret, the
+  all-zero UUID as tenant and subscription.
+- `AZURE_ENDPOINT_URL=https://localhost:5443` redirects every ARM client. If
+  `SCT_MINICLOUD_ENDPOINT_URL` is set but `AZURE_ENDPOINT_URL` is not, SCT refuses to build an ARM
+  client, so nothing is provisioned on real Azure by mistake. Two callers use
+  `AzureService.real_cloud()` on purpose: sct-runner management, and the read-only lookup of
+  released Scylla images.
+
+TLS:
+
+- The emulator serves HTTPS on port 5443 with a self-signed cert. Verification stays on.
+- SCT writes `<state_dir>/sct-ca-bundle.pem` (system roots plus `<state_dir>/tls/cert.pem`) and
+  exports it as `REQUESTS_CA_BUNDLE`. boto3 also uses it when `AWS_CA_BUNDLE` is not set, which is
+  harmless.
+- The bundle is not written to `tls/`, because under rootful docker that directory belongs to root.
+
+Guest network: VNets start at `10.180.0.0/16` (`MINICLOUD_AZURE_REGION_INDEX_OFFSET`), inside
+`10.160.0.0/11`, so no new host route is needed. Supported regions: eastus, eastus2, westus2,
+northeurope.
+
+Image:
+
+- A released `scylla_version` (for example `2026.1`) resolves to its community gallery image on
+  real Azure, as on a real-Azure run. minicloud downloads that image on first use.
+- A marketplace URN, `publisher:offer:sku:version`, pinned in `azure_image_db` still works. Do not
+  set `scylla_version` then: SCT takes it from the URN version. A `latest` version fails config
+  validation.
+- Branch versions (`master:latest`) and private gallery or managed-image ids still need a pinned
+  URN.
+- Loader and monitor use the Canonical images from `defaults/azure_config.yaml`.
+- The guest boots in about 90 seconds. The first run is slower because it downloads the image
+  through a scratch managed disk; later runs use the cache.
+
+Provisioning: minicloud reports `provisioningState: Succeeded` at once, so SCT also waits for
+`PowerState/running`. `PowerState/deallocated` means the launch failed; check `minicloud.log`.
+
+Unsupported APIs:
+
+| API | effect | handling |
+|---|---|---|
+| `Microsoft.ManagedIdentity` | the VM identity block is accepted and ignored; the metadata service hands a token to any VM | nothing to do |
+| `purchasePlan` set for every URN | loader and monitor image download may be rejected | unverified |
+| private gallery and managed-image lookup | branch versions cannot be resolved | pin a URN |
+| `virtualMachines/{vm}/restart`, `runCommand` | reboot nemeses fail (405) | QATOOLS-468; the provision test uses `not disruptive` |
+| Resource Graph | sct-runner listing | served by real Azure: the runner code uses `AzureService.real_cloud()`, not the redirected singleton |
+| `locations`, `vmSizes`, `resource_skus` | synthetic answer or multi-NIC validation only | not on the tested paths |
+
+The two standalone Azure jobs run on the lab KVM agent (`local_agent: true`). The PR label
+`test-provision-minicloud-azure` runs the same artifacts test on an Azure sct-runner,
+`Standard_D4s_v5` as sized in `configurations/minicloud/azure.yaml`: nested virtualization on
+Azure comes with the size family, and the runner code reaches real Azure through
+`AzureService.real_cloud()` while every other ARM call stays redirected. minicloud uses the Azure
+credential only for the image download, SCT only for the runner itself.
+
+### Publish the run to Argus
+
+`scripts/run-minicloud-test.sh` sets `SCT_ENABLE_ARGUS=false`, so the run sends nothing to Argus. To
+show it in Argus, send its replay log with `argus run replay`. See [Upload a minicloud run to Argus](minicloud-argus-upload.md), which
+also covers the native macOS setup.
+
 ## Troubleshooting
 
 | symptom | cause |
 |---|---|
 | preflight fails with "missing its parameter overlay" | `configurations/minicloud.yaml` was not layered after the test-case yaml |
-| container exit 137 mid-test, all VMs unreachable at once | cgroup OOM kill - the test was too big for the host. The preflight prints the required arithmetic; reduce node counts or `minicloud_lightweight_memory`, or use a bigger host |
+| container exit 137 mid-test, all VMs unreachable at once | cgroup OOM kill - the test was too big for the host. The preflight prints the required arithmetic; reduce node counts or the `minicloud_lightweight_memory*` sizes, or use a bigger host |
+| start fails with `unknown instance type 'NodeType'` in the minicloud container log | the minicloud image predates tag-matched lightweight ceilings - use a newer image, or set `minicloud_lightweight_memory_loader/_monitor` and `minicloud_lightweight_vcpus_loader/_monitor` empty |
 | container exit 143 | someone ran `docker stop minicloud` |
 | `InvalidAMIID.NotFound` on launch | AMI not cached and the container's `--aws-region` differs from where the AMI lives - or the AMI id is wrong |
 | `SnapshotNotFound` from `ListSnapshotBlocks` | dev AMI whose snapshot is not shared with the QA account - use a released version |
 | `AccessDeniedException` from `ListSnapshotBlocks`, and SCT then waits for nodes that never boot | the IAM identity has no EBS direct API permission at all - a different cause from `SnapshotNotFound` above. Grant `ebs:ListSnapshotBlocks` and `ebs:GetSnapshotBlock`. Note SCT's own log shows nothing useful here: only `minicloud.log` carries `failed to resolve image` / `background VM launch failed` |
-| "memory per shard too low" in a guest's Scylla log | `minicloud_lightweight_memory` set below ~3 GiB |
+| "memory per shard too low" in a guest's Scylla log | `minicloud_lightweight_memory` below ~1.7 GiB + 1 GiB × `minicloud_lightweight_vcpus` |
 | start aborts with "could not extract minicloud-setup.sh" or "minicloud-setup.sh failed" | host networking could not be configured - pre-create the `minicloud0` device or grant passwordless sudo |
 | guests boot and get DHCP, but SSH fails with `AuthenticationError` until the timeout | the host firewall blocks the guests' IMDS requests, so no SSH key was injected - on firewalld hosts `scripts/minicloud-firewalld-zone.sh` moves `minicloud0` into the `trusted` zone at every start and fails the build when it cannot, so either the script never ran - check that the *Start Minicloud* stage called it, or run it by hand on the host - or the block comes from a non-firewalld firewall (ufw, plain nftables), which the script deliberately leaves alone |
 | `clean-resources` refuses to run: "minicloud is not reachable" | the container died; collect its logs (`docker logs minicloud`) - cleanup against a fresh emulator would only pretend to succeed |
@@ -323,11 +549,15 @@ on firewalld hosts, `minicloud0` in the `trusted` zone (done on the agent by
 `scripts/minicloud-firewalld-zone.sh` given passwordless sudo, or by the boot-time unit - see
 [Running locally](#running-locally));
 `USER`/`HOME` set and `$HOME` writable with >=80 GiB free; `numExecutors=1` + exclusive mode,
-which is what serialises the host singletons (port 5000, the container name, `minicloud0`);
+which is what serialises the host singletons (port 5000, the Azure TLS port 5443, the container
+name, `minicloud0`);
 egress to docker.io, ghcr.io, github.com, amazonaws.com, argus.scylladb.com,
-downloads.scylladb.com. The *Minicloud Preflight* stage verifies what a shell on the agent can
+downloads.scylladb.com, and for the Azure jobs also login.microsoftonline.com (Entra ID),
+management.azure.com (ARM) and the blob host of the image export's SAS URL
+(`*.blob.storage.azure.net`). The *Minicloud Preflight* stage verifies what a shell on the agent can
 see - /dev/kvm writability, the docker daemon, `minicloud0` and its routes, the firewalld zone,
-port 5000 ownership, `USER`/`HOME`, disk headroom - and reports every problem in one pass. `numExecutors=1`, exclusive
+port 5000 ownership, `USER`/`HOME`, disk headroom - and reports every problem in one pass. It does
+not check port 5443. `numExecutors=1`, exclusive
 mode and the egress list stay manual agent configuration: nothing in the build can check them.
 
 ### The jobs
@@ -340,7 +570,9 @@ Under `jenkins-pipelines/oss/minicloud/`:
 | `minicloud-artifact-gce-image` | GCE image boot, preinstalled Scylla |
 | `minicloud-artifact-deb-aws` | `.deb` install onto stock Ubuntu, AWS backend |
 | `minicloud-artifact-rpm-gce` | `.rpm` install onto stock Rocky, GCE backend |
+| `minicloud-artifact-azure-image` | Azure image boot, preinstalled Scylla, pinned URN, lab agent |
 | `minicloud-provision-test` | 3-node provision + write smoke + non-disruptive nemesis |
+| `minicloud-provision-test-azure` | the same provision test on the Azure backend, pinned URN, lab agent |
 | `longevity-minicloud-10gb-1h` | a regular longevity test-case end to end |
 
 Job knobs: `minicloud_docker` selects the image for one run
@@ -360,8 +592,14 @@ config option with a default in `defaults/test_default.yaml`; the pipeline layer
 
 | Job parameter | SCT config option | Empty means |
 |---|---|---|
-| `minicloud_lightweight_memory` | `minicloud_lightweight_memory` | keep the yaml value (4GiB) |
-| `minicloud_lightweight_vcpus` | `minicloud_lightweight_vcpus` | keep the yaml value (1) |
+| `minicloud_lightweight_memory` | `minicloud_lightweight_memory` (`auto` derives it) | keep the yaml value (4GiB) |
+| `minicloud_lightweight_vcpus` | `minicloud_lightweight_vcpus` (`auto` derives it) | keep the yaml value (1) |
+| (`extra_environment_variables` only) | `minicloud_lightweight_memory_loader` | the db size (`minicloud_lightweight_memory`); unset keeps the yaml value (2GiB) |
+| (`extra_environment_variables` only) | `minicloud_lightweight_memory_monitor` | the db size (`minicloud_lightweight_memory`); unset keeps the yaml value (2GiB) |
+| (`extra_environment_variables` only) | `minicloud_lightweight_vcpus_loader` (`auto` derives it) | the db count (`minicloud_lightweight_vcpus`); unset keeps the yaml value (1) |
+| (`extra_environment_variables` only) | `minicloud_auto_memory_max` | keep the yaml value (6GiB) |
+| (`extra_environment_variables` only) | `minicloud_auto_vcpus_max` | keep the yaml value (2) |
+| (`extra_environment_variables` only) | `minicloud_lightweight_vcpus_monitor` | the db count (`minicloud_lightweight_vcpus`); unset keeps the yaml value (1) |
 | `minicloud_container_memory` | `minicloud_container_memory` | no docker cap on the container |
 | — (jenkinsfile / `extra_environment_variables` only) | `minicloud_container_cpus` | no docker limit |
 | — (jenkinsfile / `extra_environment_variables` only) | `minicloud_state_dir` | `~/.cache/minicloud` |
@@ -381,7 +619,24 @@ per-build choices; set them in the jenkinsfile, or per run via `extra_environmen
 
 Setting `minicloud_container_memory` also moves the preflight guest-memory gate onto that cap
 instead of the host's free memory - the cgroup OOM killer enforces the cap, so measuring the host
-would pass a test the cap then kills.
+would pass a test the cap then kills. The guests' QEMU processes run inside the cap, so the gate
+adds their 1 GiB per guest to it; the 2 GiB base headroom stays out, since dockerd and SCT run
+outside the container.
+
+The weekly-minicloud rolling-upgrade twins in `configurations/triggers/rolling-upgrade.yaml` set
+the four size params to `auto`, so they need no per-host values (see "Sizes derived from the host").
+
+#### Stress during the upgrade
+
+`configurations/minicloud.yaml` sets `keep_stress_alive_during_upgrade: true` for every minicloud
+upgrade run. Stress commands sized for a real cloud can end before the last node is upgraded, so
+the upgrade tests rerun them in 5-minute passes until the test waits for them. This applies to
+`write_stress_during_entire_test` and `stress_cmd_read_60m` in `test_rolling_upgrade`, and to each
+command of `stress_during_entire_upgrade` in `test_generic_cluster_upgrade`. The first pass runs
+the command as written, so later reads find every row it writes. Only cassandra-stress (`n=`
+becomes `duration=5m`) and YCSB (`maxexecutiontime=300`) can be limited by time. Other commands
+run once, and so does a cassandra-stress command with `n=` but no `-pop`: there `n=` also sets
+the key range, which `duration=` would change.
 
 ### Guest memory locking
 
@@ -397,9 +652,22 @@ picks one of two consistent setups:
 
 On, a host that cannot fit the guests fails at instance launch. Off, the guests can still be
 swapped out, but they hold far less memory: with `--lock-memory` Seastar prefaults all of Scylla's
-memory. `developer_mode` does not control that lock - only `memory.conf` does. Switching modes
+memory. Only `memory.conf` controls that lock. Switching modes
 restarts a reused container. Off also pairs well with aggressive KSM scanning on the host
 (`/sys/kernel/mm/ksm/pages_to_scan`, `sleep_millisecs`).
+
+### Reactor polling on shared host CPUs
+
+All guests share the host CPUs with QEMU, minicloud and SCT. A Seastar reactor polls for events
+instead of sleeping, so a mostly idle db guest still shows 100% CPU, and six 2-vCPU db guests hold
+twelve host threads. `minicloud_scylla_overcommitted_cpu` (default `true`) starts scylla-server on
+every db guest with `--idle-poll-time-us 0 --poll-aio 0`, so the reactors give the CPU back while
+they wait. Scylla documents this setting for hypervisors that overcommit the CPU. Unlike
+`--overprovisioned`, it does not change thread affinity or memory settings.
+
+To keep production polling, set `SCT_MINICLOUD_SCYLLA_OVERCOMMITTED_CPU=false`. If a test-case's
+`append_scylla_args` already sets `--idle-poll-time-us`, `--poll-aio` or `--overprovisioned`, SCT
+keeps those.
 
 ### Triggering from staging_trigger.py
 

@@ -24,46 +24,45 @@ from google.api_core.exceptions import Forbidden
 
 from sdcm import mgmt
 from sdcm.argus_results import (
+    ManagerOneOneRestoreBenchmarkResult,
+    ManagerRestoreBenchmarkResult,
     send_manager_benchmark_results_to_argus,
     send_manager_snapshot_details_to_argus,
-    ManagerRestoreBenchmarkResult,
-    ManagerOneOneRestoreBenchmarkResult,
 )
-from sdcm.mgmt import ScyllaManagerError, TaskStatus, HostStatus, HostSsl, HostRestStatus
-from sdcm.mgmt.argus_report import report_to_argus, ManagerReportType
+from sdcm.mgmt import HostRestStatus, HostSsl, HostStatus, ScyllaManagerError, TaskStatus
+from sdcm.mgmt.argus_report import ManagerReportType, report_to_argus
 from sdcm.mgmt.cli import RestoreTask
 from sdcm.mgmt.common import (
-    reconfigure_scylla_manager,
-    get_persistent_snapshots,
-    get_backup_size,
     BackupRetentionLockMode,
     ObjectStorageUploadMode,
+    get_backup_size,
+    get_persistent_snapshots,
+    reconfigure_scylla_manager,
 )
+from sdcm.mgmt.operations import ManagerTestFunctionsMixIn, SnapshotData
+from sdcm.nemesis.monkey.manager import MgmtRepair
 from sdcm.provision.helpers.certificate import (
-    create_ca,
-    TLSAssets,
     CA_CERT_FILE,
     JKS_TRUSTSTORE_FILE,
     SCYLLA_SSL_CONF_DIR,
+    TLSAssets,
+    create_ca,
 )
 from sdcm.provision.scylla_yaml.auxiliaries import ClientEncryptionOptions
-from sdcm.nemesis.monkey import MgmtRepair
-from sdcm.utils.adaptive_timeouts import adaptive_timeout, Operations
-from sdcm.utils.alternator.table_setup import alternator_backuped_tables
-from sdcm.utils.aws_utils import AwsIAM
-from sdcm.utils.features import is_tablets_feature_enabled
-from sdcm.utils.common import reach_enospc_on_node, clean_enospc_on_node
-from sdcm.utils.time_utils import ExecutionTimer
-from sdcm.mgmt.operations import ManagerTestFunctionsMixIn, SnapshotData
-from sdcm.sct_events.system import InfoEvent
 from sdcm.sct_events.group_common_events import (
+    ignore_aborted_snapshot_upload_storage_io_errors,
     ignore_no_space_errors,
     ignore_snapshot_listing_oversized_allocation,
     ignore_stream_mutation_fragments_errors,
-    ignore_aborted_snapshot_upload_storage_io_errors,
 )
+from sdcm.sct_events.system import InfoEvent
+from sdcm.utils.adaptive_timeouts import Operations, adaptive_timeout
+from sdcm.utils.alternator.table_setup import alternator_backuped_tables
+from sdcm.utils.aws_utils import AwsIAM
+from sdcm.utils.common import clean_enospc_on_node, reach_enospc_on_node
+from sdcm.utils.features import is_tablets_feature_enabled
 from sdcm.utils.tablets.common import TabletsConfiguration
-from sdcm.utils.version_utils import ComparableScyllaVersion
+from sdcm.utils.time_utils import ExecutionTimer
 
 
 class ManagerRestoreTests(ManagerTestFunctionsMixIn):
@@ -262,12 +261,8 @@ class ManagerBackupTests(ManagerRestoreTests):
         for node in self.db_cluster.nodes:
             node.run_nodetool("compact")
 
-        ctx = (
-            ignore_snapshot_listing_oversized_allocation()
-            if ComparableScyllaVersion(self.db_cluster.nodes[0].scylla_version) <= "2026.3.0"
-            else nullcontext()
-        )
-        with ctx:
+        # Filter is active only while https://scylladb.atlassian.net/browse/SCYLLADB-5320 is open
+        with ignore_snapshot_listing_oversized_allocation():
             backup_task.start(continue_task=False)
             backup_task.wait_and_get_final_status(step=10)
 
@@ -290,7 +285,9 @@ class ManagerBackupTests(ManagerRestoreTests):
         with ignore_no_space_errors(node=target_node):
             try:
                 backup_task = mgr_cluster.create_backup_task(location_list=self.locations, method=self.backup_method)
-                backup_task.wait_for_uploading_stage()
+                # The test needs the snapshot to be taken before the disk is filled, so that the resumed run reuses
+                # it. Any stage from the data upload on gives that.
+                backup_task.wait_for_started_upload_stage()
 
                 ctx = (
                     ignore_aborted_snapshot_upload_storage_io_errors()
@@ -1047,16 +1044,24 @@ class ManagerSuspendTests(ManagerTestFunctionsMixIn):
         self.log.info("finishing test_suspend_and_resume_without_starting_tasks")
 
     def test_suspend_and_resume(self):
-        with self.subTest("Suspend and resume backup task"):
-            self._test_suspend_and_resume_task_template(task_type="backup")
-        with self.subTest("Suspend and resume repair task"):
-            self._test_suspend_and_resume_task_template(task_type="repair")
-        with self.subTest("Suspend and resume without starting task"):
-            self._test_suspend_and_resume_without_starting_tasks()
-        with self.subTest("Suspend with on resume start tasks flag after duration has passed"):
-            self._test_suspend_with_on_resume_start_tasks_flag_template(wait_for_duration=True)
-        with self.subTest("Suspend with on resume start tasks flag before duration has passed"):
-            self._test_suspend_with_on_resume_start_tasks_flag_template(wait_for_duration=False)
+        # Suspending Manager aborts the running native backup task, which makes Scylla log the same
+        # snapshot upload errors as stopping the task (https://github.com/scylladb/scylladb/issues/24642)
+        ctx = (
+            ignore_aborted_snapshot_upload_storage_io_errors()
+            if self.params.get("manager_backup_restore_method") == "native"
+            else nullcontext()
+        )
+        with ctx:
+            with self.subTest("Suspend and resume backup task"):
+                self._test_suspend_and_resume_task_template(task_type="backup")
+            with self.subTest("Suspend and resume repair task"):
+                self._test_suspend_and_resume_task_template(task_type="repair")
+            with self.subTest("Suspend and resume without starting task"):
+                self._test_suspend_and_resume_without_starting_tasks()
+            with self.subTest("Suspend with on resume start tasks flag after duration has passed"):
+                self._test_suspend_with_on_resume_start_tasks_flag_template(wait_for_duration=True)
+            with self.subTest("Suspend with on resume start tasks flag before duration has passed"):
+                self._test_suspend_with_on_resume_start_tasks_flag_template(wait_for_duration=False)
 
 
 class ManagerHelperTests(ManagerTestFunctionsMixIn):
@@ -1115,6 +1120,7 @@ class ManagerHelperTests(ManagerTestFunctionsMixIn):
         )
 
         size_on_bucket = self.get_snapshot_size_on_bucket(cluster_id=mgr_cluster.id, locations=location_list)
+        ks_size = self.get_keyspaces_disk_size_gb([ks_name])
 
         if is_cloud_manager:
             self.log.info("Copy bucket with snapshot since the original bucket is deleted together with cluster")
@@ -1137,7 +1143,7 @@ class ManagerHelperTests(ManagerTestFunctionsMixIn):
         self.log.info("Send snapshot details to Argus")
         snapshot_details = {
             "tag": backup_task.get_snapshot_tag(),
-            "size": backup_size,
+            "duration": int(backup_task.duration.total_seconds()),
             "locations": ",".join(location_list),
             "ks_name": ks_name,
             "scylla_version": self.params.get_version_based_on_conf()[0],
@@ -1147,6 +1153,8 @@ class ManagerHelperTests(ManagerTestFunctionsMixIn):
         }
         if size_on_bucket is not None:
             snapshot_details["size_on_bucket"] = size_on_bucket
+        if ks_size is not None:
+            snapshot_details["size"] = ks_size
         self.log.debug(f"Snapshot details: {snapshot_details}")
         send_manager_snapshot_details_to_argus(
             argus_client=self.test_config.argus_client(),

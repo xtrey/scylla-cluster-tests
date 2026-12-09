@@ -12,14 +12,14 @@
 # Copyright (c) 2020 ScyllaDB
 import logging
 import re
-from contextlib import contextmanager, ExitStack, ContextDecorator
+from contextlib import ContextDecorator, ExitStack, contextmanager
 from functools import wraps
-from typing import ContextManager, Callable, Sequence
+from typing import Callable, ContextManager, Sequence
 
 from sdcm.cluster import TestConfig
 from sdcm.sct_events import Severity
 from sdcm.sct_events.database import DatabaseLogEvent
-from sdcm.sct_events.filters import DbEventsFilter, EventsSeverityChangerFilter, EventsFilter
+from sdcm.sct_events.filters import DbEventsFilter, EventsFilter, EventsSeverityChangerFilter
 from sdcm.sct_events.loaders import YcsbStressEvent
 from sdcm.sct_events.monitors import PrometheusAlertManagerEvent
 from sdcm.utils.issues import SkipPerIssues
@@ -513,7 +513,7 @@ def ignore_raft_topology_cmd_failing():
             EventsSeverityChangerFilter(
                 new_severity=Severity.WARNING,
                 event_class=DatabaseLogEvent,
-                regex=r".*raft_topology - raft_topology_cmd stream_ranges failed with: streaming::stream_exception \(Stream failed\)",
+                regex=r".*raft_topology - raft_topology_cmd stream_ranges failed with: streaming::stream_exception(?: \(|: )Stream failed",
                 extra_time_to_expiration=30,
             )
         )
@@ -521,7 +521,7 @@ def ignore_raft_topology_cmd_failing():
             EventsSeverityChangerFilter(
                 new_severity=Severity.WARNING,
                 event_class=DatabaseLogEvent,
-                regex=r".*raft_topology\s+-\s+raft_topology_cmd stream_ranges failed with:\s+seastar::gate_closed_exception \(gate closed\).*",
+                regex=r".*raft_topology\s+-\s+raft_topology_cmd stream_ranges failed with:\s+seastar::gate_closed_exception(?: \(|: )gate closed.*",
                 extra_time_to_expiration=30,
             )
         )
@@ -574,7 +574,7 @@ def ignore_take_snapshot_failing():
             EventsSeverityChangerFilter(
                 new_severity=Severity.WARNING,
                 event_class=DatabaseLogEvent,
-                regex=r".*api - take_snapshot failed: std::runtime_error \(Keyspace.*snapshot.*already exists",
+                regex=r".*api - take_snapshot failed: std::runtime_error(?: \(|: )Keyspace.*snapshot.*already exists",
                 extra_time_to_expiration=60,
             )
         )
@@ -625,8 +625,7 @@ def ignore_raft_applier_gate_closed_errors():
         regex=(
             r".*raft\s+-\s+\[[0-9a-f-]+\]\s+"
             r"applier fiber stopped because of the error:\s*"
-            r".*?raft::state_machine_error"
-            r".*?seastar::gate_closed_exception\s+\(gate closed\).*"
+            r".*?(?:raft::state_machine_error|State machine error at ).*?gate.*closed.*"
         ),
         extra_time_to_expiration=30,
     ):
@@ -668,18 +667,19 @@ def ignore_aborted_snapshot_upload_storage_io_errors():
             issues="https://github.com/scylladb/scylladb/issues/24642",
             params=TestConfig().tester_obj().params,
         ):
+            # Older Scylla formats nested exceptions as "type (message)", newer as "type: message".
             stack.enter_context(
                 EventsSeverityChangerFilter(
                     new_severity=Severity.WARNING,
                     event_class=DatabaseLogEvent,
-                    regex=r".*std::runtime_error \(Failed to parse ETag list\. Aborting multipart upload\.\)",
+                    regex=r".*std::runtime_error(?: \(|: )Failed to parse ETag list\. Aborting multipart upload\.",
                 )
             )
             stack.enter_context(
                 EventsSeverityChangerFilter(
                     new_severity=Severity.WARNING,
                     event_class=DatabaseLogEvent,
-                    regex=r".*storage_io_error \(S3 error \(seastar::abort_requested_exception \(abort requested\)\)\)",
+                    regex=r".*storage_io_error(?: \(|: )S3 error \(seastar::abort_requested_exception(?: \(|: )abort requested",
                 )
             )
         yield
@@ -707,14 +707,22 @@ def oversized_allocation_filter(
 
 @contextmanager
 def ignore_snapshot_listing_oversized_allocation():
-    with oversized_allocation_filter("storage_service_json::snapshot"):
+    """Ignore the oversized allocation Scylla makes when listing snapshots, while SCYLLADB-5320 is open.
+
+    scylladb/scylladb#26736 fixed only the copy in json_list_template; api::set_snapshot still builds a
+    std::vector<storage_service_json::snapshot> per table, tracked in SCYLLADB-5320.
+    """
+    with ExitStack() as stack:
+        if SkipPerIssues(
+            issues="https://scylladb.atlassian.net/browse/SCYLLADB-5320",
+            params=TestConfig().tester_obj().params,
+        ):
+            stack.enter_context(oversized_allocation_filter("storage_service_json::snapshot"))
         yield
 
 
 def decorate_with_context(context_list: list[Callable | ContextManager] | Callable | ContextManager):
-    """
-    helper to decorate a function to run with a list of callables that return context managers
-    """
+    """Helper to decorate a function to run with a list of callables that return context managers"""
     context_list = context_list if isinstance(context_list, Sequence) else [context_list]
     for context in context_list:
         assert callable(context) or isinstance(context, ContextManager), (
@@ -746,9 +754,7 @@ def decorate_with_context(context_list: list[Callable | ContextManager] | Callab
 def decorate_with_context_if_issues_open(
     contexts: list[Callable | ContextManager] | Callable | ContextManager, issue_refs: list[str]
 ):
-    """
-    Helper to decorate a function, to apply the provided contexts only if referenced GitHub issues are opened.
-    """
+    """Helper to decorate a function, to apply the provided contexts only if referenced GitHub issues are opened."""
 
     def decorator(func):
         @wraps(func)

@@ -15,14 +15,14 @@
 
 from __future__ import annotations
 
-from functools import (
-    cache,
-    cached_property,
-)
 import hashlib
 import logging
 import re
 import time
+from functools import (
+    cache,
+    cached_property,
+)
 
 import oci
 from oci.core import BlockstorageClient, ComputeClient, VirtualNetworkClient
@@ -33,9 +33,9 @@ from oci.object_storage import ObjectStorageClient
 from oci.work_requests import WorkRequestClient
 
 from sdcm.keystore import KeyStore
-from sdcm.provision.provisioner import VmArch
 from sdcm.utils.metaclasses import Singleton
 from sdcm.utils.scylla_sha import scylla_sha_from_version, scylla_version_matches_sha, sha_selector
+from sdcm.utils.vm_arch import VmArch
 
 LOGGER = logging.getLogger(__name__)
 
@@ -67,7 +67,6 @@ def vmarch_to_oci(arch: VmArch) -> str:
     Raises:
         ValueError: If architecture is not supported
     """
-
     if arch is VmArch.X86:
         return "x86_64"
     elif arch is VmArch.ARM:
@@ -368,6 +367,24 @@ def list_instances_oci(
         LOGGER.info("Found total of %d OCI instances", len(all_instances))
 
     return all_instances
+
+
+def get_oci_instance_ips(instance: Instance) -> tuple[str | None, str]:
+    """Return the (public, private) IP of the primary VNIC of an OCI instance.
+
+    `Instance.region` is a short key (`iad`, `phx`) for the oldest regions, so map it to the full name.
+    """
+    region = oci.regions.REGIONS_SHORT_NAMES.get(instance.region, instance.region)
+    attachments = oci.pagination.list_call_get_all_results(
+        OciService().get_compute_client(region=region).list_vnic_attachments,
+        compartment_id=instance.compartment_id,
+        instance_id=instance.id,
+    ).data
+    network_client = OciService().get_network_client(region=region)
+    vnics = [network_client.get_vnic(a.vnic_id).data for a in attachments if a.lifecycle_state == "ATTACHED"]
+    if not (vnic := next((v for v in vnics if v.is_primary), None)):
+        raise ValueError(f"No attached primary VNIC on OCI instance {instance.display_name}")
+    return vnic.public_ip, vnic.private_ip
 
 
 def filter_oci_by_tags(tags_dict: dict, instances: list[Instance], tag_namespace: str = "sct") -> list[Instance]:

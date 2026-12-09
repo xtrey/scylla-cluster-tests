@@ -13,58 +13,71 @@
 #
 # Copyright (c) 2016 ScyllaDB
 
-import traceback
-from itertools import zip_longest, chain, count as itertools_count
+import contextlib
 import json
 import random
-import time
 import re
-from functools import wraps, cache
-from typing import List
-import contextlib
+import time
+import traceback
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import datetime
+from functools import cache, wraps
+from itertools import chain, zip_longest
+from itertools import count as itertools_count
+from typing import Callable, List
+from uuid import UUID
 
 import cassandra
 import tenacity
-from argus.client.sct.types import Package
 from cassandra import ConsistencyLevel
-from cassandra.query import SimpleStatement
+from cassandra.query import SimpleStatement, ValueSequence
 
-from sdcm import argus_results
-from sdcm import wait
+from argus.client.sct.types import Package
+from sdcm import argus_results, wait
 from sdcm.cluster import BaseNode
-from sdcm.utils.apt import apt_cmd
-from sdcm.utils.issues import SkipPerIssues
+from sdcm.exceptions import Group0LimitedVotersFeatureNotEnableOnNodes
 from sdcm.fill_db_data import FillDatabaseData
+from sdcm.rest.raft_upgrade_procedure import RaftUpgradeProcedure
 from sdcm.sct_events import Severity
-from sdcm.stress_thread import CassandraStressThread
-from sdcm.utils.parallel_object import ParallelObject, ParallelObjectException
-from sdcm.utils.decorators import retrying
-from sdcm.utils.sstable.sstable_utils import get_sstable_data_dump_command
-from sdcm.utils.user_profile import get_profile_content
-from sdcm.utils.version_utils import (
-    get_node_supported_sstable_versions,
-    get_node_enabled_sstable_version,
-    ComparableScyllaVersion,
-)
-from sdcm.sct_events.system import InfoEvent
 from sdcm.sct_events.database import IndexSpecialColumnErrorEvent
 from sdcm.sct_events.group_common_events import (
     decorate_with_context,
-    oversized_allocation_filter,
     ignore_abort_requested_errors,
+    ignore_raft_topology_cmd_failing,
     ignore_upgrade_schema_errors,
     ignore_ycsb_connection_refused,
-    ignore_raft_topology_cmd_failing,
+    oversized_allocation_filter,
 )
+from sdcm.sct_events.system import InfoEvent
+from sdcm.stress_thread import CassandraStressThread
 from sdcm.utils import loader_utils
+from sdcm.utils.apt import APT_LOCK_FILES, apt_cmd, apt_lock_wait
+from sdcm.utils.decorators import retrying
 from sdcm.utils.features import CONSISTENT_TOPOLOGY_CHANGES_FEATURE, is_tablets_feature_enabled
+from sdcm.utils.issues import SkipPerIssues
+from sdcm.utils.parallel_object import ParallelObject, ParallelObjectException
+from sdcm.utils.sstable.sstable_utils import get_sstable_data_dump_command
+from sdcm.utils.stress_keep_alive import StressKeepAlive, finish_all
+from sdcm.utils.user_profile import get_profile_content
+from sdcm.utils.version_utils import (
+    ComparableScyllaVersion,
+    get_node_enabled_sstable_version,
+    get_node_supported_sstable_versions,
+)
 from sdcm.wait import wait_for
-from sdcm.rest.raft_upgrade_procedure import RaftUpgradeProcedure
 from test_lib.sla import create_sla_auth
-from sdcm.exceptions import Group0LimitedVotersFeatureNotEnableOnNodes
-
 
 NUMBER_OF_ROWS_FOR_TRUNCATE_TEST = 10
+
+# apt lock handling for the 600s retried upgrade/rollback commands. The waits have to end well
+# before the SSH timeout, otherwise the waiting retry itself becomes an orphan which later runs
+# apt-get next to the following retry. After the wait the stale holder is killed.
+UPGRADE_APT_LOCK_KWARGS = {
+    "lock_timeout": 240,
+    "kill_stale": True,
+    "options": {"DPkg::Lock::Timeout": "60"},
+}
 
 # jira:SCYLLADB-2533 - the `rpc::client::wait_for_reply` oversized allocation - is fixed by a seastar bump
 # (jira:SCYLLADB-1541) which landed on master only. The backports were declined both for 2026.1
@@ -76,15 +89,67 @@ OVERSIZED_RPC_ALLOCATION_SYMBOL = "seastar::rpc::client::wait_for_reply"
 OVERSIZED_ACK2_ALLOCATION_SYMBOL = "gms::gossiper::do_send_ack2_msg"
 
 
+@dataclass
+class TruncationCheck:
+    """What the truncate check carries from before the node step to after it; per-table maps are keyed by table name."""
+
+    table_ids: dict[str, UUID]
+    nodes_by_host_id: dict[str, BaseNode]
+    replicas_before: dict[str, set[str]]
+    baseline: dict[str, dict[str, datetime | None]]
+    expected_nodes: dict[str, list[BaseNode]] = field(default_factory=dict)
+    recorded: dict[str, dict[str, datetime]] = field(default_factory=dict)
+
+    @property
+    def all_expected_nodes(self) -> list[BaseNode]:
+        return list({node.name: node for nodes in self.expected_nodes.values() for node in nodes}.values())
+
+
+def expected_record_hosts(replicas_before: set[str], replicas_after: set[str], all_hosts: set[str]) -> set[str]:
+    """Return the host ids that must hold a record: the tablet replicas that stayed in place, or every host for vnodes.
+
+    TRUNCATE on a tablet table runs only on the hosts that hold a replica, and a tablet can move while the test runs.
+    """
+    if not replicas_before and not replicas_after:
+        return set(all_hosts)
+    return replicas_before & replicas_after
+
+
+def missing_fresh_records(baseline: dict[str, datetime | None], found: dict[str, datetime | None]) -> dict[str, str]:
+    """Map each node whose record is absent or not newer than its pre-TRUNCATE baseline to the reason."""
+    problems = {}
+    for node, truncated_at in found.items():
+        before = baseline.get(node)
+        if truncated_at is None:
+            problems[node] = "no record"
+        elif before is not None and truncated_at <= before:
+            problems[node] = f"record {truncated_at} is not newer than {before}"
+    return problems
+
+
+def changed_records(recorded: dict[str, datetime], found: dict[str, datetime | None]) -> dict[str, str]:
+    """Map each node whose record seen after the TRUNCATE is gone or different now to the reason."""
+    problems = {}
+    for node, truncated_at in recorded.items():
+        now = found.get(node)
+        if now is None:
+            problems[node] = f"record {truncated_at} is gone"
+        elif now != truncated_at:
+            problems[node] = f"record {truncated_at} became {now}"
+    return problems
+
+
 def truncate_entries(func):
     @wraps(func)
     def inner(self, *args, **kwargs):
+        check = None
         if self.do_truncates:
             node = args[0]
             with self.db_cluster.cql_connection_patient(node, keyspace="truncate_ks", connect_timeout=600) as session:
-                self.actions_log.info("Start truncate simple tables")
                 session.default_timeout = 60.0 * 5
                 session.default_consistency_level = ConsistencyLevel.QUORUM
+                check = self._prepare_truncation_check(session)
+                self.actions_log.info("Start truncate simple tables")
                 try:
                     self.cql_truncate_simple_tables(session=session, rows=NUMBER_OF_ROWS_FOR_TRUNCATE_TEST)
                     self.actions_log.info("Finish truncate simple tables")
@@ -93,17 +158,21 @@ def truncate_entries(func):
                         message=f"Failed truncate simple tables. Error: {details!s}. Traceback: {traceback.format_exc()}",
                         severity=Severity.ERROR,
                     ).publish()
-                self.validate_truncated_entries_for_table(session=session, system_truncated=True)
+                    check = None
+                if check is not None:
+                    self._verify_truncation_recorded(session, check)
 
         func_result = func(self, *args, **kwargs)
 
         if self.do_truncates:
+            if check is not None:
+                self._verify_truncation_records_kept(check)
             # re-new connection
             with self.db_cluster.cql_connection_patient(node, keyspace="truncate_ks", connect_timeout=600) as session:
                 session.default_timeout = 60.0 * 5
                 session.default_consistency_level = ConsistencyLevel.QUORUM
-                self.validate_truncated_entries_for_table(session=session, system_truncated=True)
-                self.read_data_from_truncated_tables(session=session)
+                if check is not None:
+                    self.read_data_from_truncated_tables(session=session, table_names=list(check.table_ids))
                 self.cql_insert_data_to_simple_tables(session=session, rows=NUMBER_OF_ROWS_FOR_TRUNCATE_TEST)
 
         return func_result
@@ -151,10 +220,36 @@ def recover_conf(node):
         )
 
 
+PKG_TIMEOUT = 600
+# The download gets this much, plus 30 s for the kill, so it ends on the node before the SSH timeout.
+PKG_DOWNLOAD_DEADLINE = PKG_TIMEOUT - 60
+
+
+def download_then_install(node, pkg_cmd: Callable[[str], str]) -> None:
+    """Download the packages of a yum/apt-get command under a remote deadline, then install them from the cache.
+
+    The SCT timeout closes only the SSH channel: a package manager stalled on a mirror keeps running
+    and holds its lock, and the retries fail on it. The remote `timeout` ends the download first.
+    Killing a download is safe, and the retry resumes it. The install then can't stall on a mirror,
+    and fails right away if the cache is incomplete. See SCT-1426 and SCT-1456.
+
+    `pkg_cmd` builds the command from the download-only or cache-only flag: an apt_cmd() with a lock
+    wait is wrapped in ``bash -c '...'``, so the flag has to go inside it.
+    """
+    if node.distro.is_rhel_like:
+        prefix, download_only, cache_only = "", "--downloadonly", "-C"
+    else:
+        prefix, download_only, cache_only = "env DEBIAN_FRONTEND=noninteractive ", "--download-only", "--no-download"
+    node.remoter.sudo(
+        f"timeout --kill-after=30s {PKG_DOWNLOAD_DEADLINE} {prefix}{pkg_cmd(download_only)}",
+        retry=3,
+        timeout=PKG_TIMEOUT,
+    )
+    node.remoter.sudo(f"{prefix}{pkg_cmd(cache_only)}", retry=3, timeout=PKG_TIMEOUT)
+
+
 class UpgradeTest(FillDatabaseData, loader_utils.LoaderUtilsMixin):
-    """
-    Test a Scylla cluster upgrade.
-    """
+    """Test a Scylla cluster upgrade."""
 
     def setUp(self):
         super().setUp()
@@ -211,8 +306,9 @@ class UpgradeTest(FillDatabaseData, loader_utils.LoaderUtilsMixin):
     system_upgrade_timeout = 30 * 60
 
     def should_do_complex_profile(self) -> bool:
-        """
-        since tablets doesn't support complex profiles with index, we need to replace them with simple profiles without index
+        """Replace complex stress profiles with simple ones without indexes.
+
+        Tablets don't support complex profiles with an index.
         """
         if is_tablets_feature_enabled(self.db_cluster.nodes[0]):
             if SkipPerIssues("https://github.com/scylladb/scylladb/issues/22677", params=self.params):
@@ -223,10 +319,98 @@ class UpgradeTest(FillDatabaseData, loader_utils.LoaderUtilsMixin):
     def _query_from_one_table(self, session, query, table_name) -> list:
         return self.rows_to_list(session.execute(SimpleStatement(query.format(table_name)), timeout=300))
 
-    def read_data_from_truncated_tables(self, session):
+    def _tablet_replica_hosts(self, session, table_id: UUID) -> set[str]:
+        rows = session.execute("SELECT replicas FROM system.tablets WHERE table_id = %s", (table_id,))
+        return {str(host_id) for row in rows for host_id, _ in row.replicas}
+
+    def _read_host_ids_and_records(
+        self, nodes: list[BaseNode], table_ids: dict[str, UUID]
+    ) -> tuple[dict[str, BaseNode], dict[str, dict[str, datetime | None]]]:
+        nodes_by_host_id, truncated_at = {}, {}
+        for node in nodes:
+            with self.db_cluster.cql_connection_patient_exclusive(node) as session:
+                nodes_by_host_id[str(session.execute("SELECT host_id FROM system.local").one().host_id)] = node
+                rows = session.execute(
+                    "SELECT table_uuid, truncated_at FROM system.truncated WHERE table_uuid IN %s",
+                    (ValueSequence(table_ids.values()),),
+                )
+                # one row per shard; keep the oldest, so a single stale shard fails the check
+                by_id = {}
+                for row in rows:
+                    by_id[row.table_uuid] = min(row.truncated_at, by_id.get(row.table_uuid, row.truncated_at))
+                truncated_at[node.name] = by_id
+        records = {
+            table: {node: by_id.get(table_id) for node, by_id in truncated_at.items()}
+            for table, table_id in table_ids.items()
+        }
+        return nodes_by_host_id, records
+
+    def _prepare_truncation_check(self, session) -> TruncationCheck:
+        rows = session.execute("SELECT table_name, id FROM system_schema.tables WHERE keyspace_name='truncate_ks'")
+        ids = {row.table_name: row.id for row in rows}
+        names = [f"truncate_table{i}" for i in range(NUMBER_OF_ROWS_FOR_TRUNCATE_TEST)]
+        if missing := [name for name in names if name not in ids]:
+            raise AssertionError(f"Tables not found in truncate_ks: {', '.join(missing)}")
+        table_ids = {name: ids[name] for name in names}
+
+        nodes_by_host_id, baseline = self._read_host_ids_and_records(self.db_cluster.data_nodes, table_ids)
+        replicas_before = {
+            table: self._tablet_replica_hosts(session, table_id) for table, table_id in table_ids.items()
+        }
+        return TruncationCheck(
+            table_ids=table_ids, nodes_by_host_id=nodes_by_host_id, replicas_before=replicas_before, baseline=baseline
+        )
+
+    def _verify_truncation_recorded(self, session, check: TruncationCheck) -> None:
+        nodes_by_host_id = check.nodes_by_host_id
+        problems = []
+        for table, table_id in check.table_ids.items():
+            before = check.replicas_before[table]
+            after = self._tablet_replica_hosts(session, table_id)
+            expected = expected_record_hosts(before, after, set(nodes_by_host_id))
+            moved = before ^ after
+            if not expected:
+                problems.append(
+                    f"{table}: no replica stayed in place during the truncate: before {sorted(before)}, after {sorted(after)}"
+                )
+            problems.extend(
+                f"{table}: replica host {host_id} is not a data node"
+                for host_id in sorted(expected - nodes_by_host_id.keys())
+            )
+            if moved:
+                self.log.info("%s: replicas moved during the truncate, not checked: %s", table, sorted(moved))
+            check.expected_nodes[table] = [
+                nodes_by_host_id[host_id] for host_id in expected if host_id in nodes_by_host_id
+            ]
+
+        _, records = self._read_host_ids_and_records(check.all_expected_nodes, check.table_ids)
+        for table in check.table_ids:
+            found = {node.name: records[table][node.name] for node in check.expected_nodes[table]}
+            problems.extend(
+                f"{table} on {node}: {reason}"
+                for node, reason in sorted(missing_fresh_records(check.baseline[table], found).items())
+            )
+            check.recorded[table] = {
+                node: truncated_at for node, truncated_at in found.items() if truncated_at is not None
+            }
+        if problems:
+            self.fail("Truncation is not recorded on every replica:\n" + "\n".join(problems))
+
+    def _verify_truncation_records_kept(self, check: TruncationCheck) -> None:
+        _, records = self._read_host_ids_and_records(check.all_expected_nodes, check.table_ids)
+        problems = []
+        for table in check.table_ids:
+            found = {node.name: records[table][node.name] for node in check.expected_nodes[table]}
+            problems.extend(
+                f"{table} on {node}: {reason}"
+                for node, reason in sorted(changed_records(check.recorded[table], found).items())
+            )
+        if problems:
+            self.fail("Truncation records changed during the node step:\n" + "\n".join(problems))
+
+    def read_data_from_truncated_tables(self, session, table_names: Iterable[str]):
         truncate_query = "SELECT COUNT(*) FROM {}"
-        tables_name = self.get_tables_name_of_keyspace(session=session, keyspace_name="truncate_ks")
-        for table_name in tables_name:
+        for table_name in table_names:
             self.actions_log.info(f"Start read data from {table_name} tables")
             try:
                 count = self._query_from_one_table(session=session, query=truncate_query, table_name=table_name)
@@ -241,30 +425,6 @@ class UpgradeTest(FillDatabaseData, loader_utils.LoaderUtilsMixin):
                     message=f"Failed read data from {table_name} tables. Error: {details!s}. Traceback: {traceback.format_exc()}",
                     severity=Severity.ERROR,
                 ).publish()
-
-    def validate_truncated_entries_for_table(self, session, system_truncated=False):
-        tables_id = self.get_tables_id_of_keyspace(session=session, keyspace_name="truncate_ks")
-
-        for table_id in tables_id:
-            if system_truncated:
-                # validate truncation entries in the system.truncated table - expected entry
-                truncated_time = self.get_truncated_time_from_system_truncated(session=session, table_id=table_id)
-                self.assertTrue(
-                    truncated_time, msg="Expected truncated entry in the system.truncated table, but it's not found"
-                )
-
-            # validate truncation entries in the system.local table - not expected entry
-            truncated_time = self.get_truncated_time_from_system_local(session=session)
-            if system_truncated:
-                self.assertEqual(
-                    truncated_time,
-                    [[None]],
-                    msg="Not expected truncated entry in the system.local table, but it's found",
-                )
-            else:
-                self.assertTrue(
-                    truncated_time, msg="Expected truncated entry in the system.local table, but it's not found"
-                )
 
     @truncate_entries
     def upgrade_node(self, node, upgrade_sstables=True):
@@ -364,22 +524,15 @@ class UpgradeTest(FillDatabaseData, loader_utils.LoaderUtilsMixin):
                     scylla_pkg_ver += f" {scylla_pkg}-machine-image"
             with self.actions_log.action_scope("updating packages"):
                 if node.distro.is_rhel_like:
-                    node.remoter.run(rf"sudo yum update {scylla_pkg_ver}\* -y", retry=3, timeout=600)
+                    download_then_install(node, lambda flag: rf"yum update {scylla_pkg_ver}\* -y {flag}")
                 else:
-                    # Use apt_cmd() (as done elsewhere, e.g. BaseNode.install_package() /
-                    # upgrade_manager_agent()) so that a retry after an SSH timeout waits for
-                    # the dpkg frontend lock (DPkg::Lock::Timeout) instead of immediately
-                    # failing while the previous apt-get process is still running and holding
-                    # it. See SCT-839.
-                    dist_upgrade_cmd = apt_cmd(
-                        f"dist-upgrade {scylla_pkg_ver} -y",
-                        options={"DPkg::Lock::Timeout": "300"},
-                    )
-                    node.remoter.sudo(apt_cmd("update"), retry=3, timeout=600)
-                    node.remoter.sudo(
-                        f"DEBIAN_FRONTEND=noninteractive {dist_upgrade_cmd}",
-                        retry=3,
-                        timeout=600,
+                    # A retry after the SSH timeout finds the previous apt-get still running on the
+                    # node and holding the locks (SCT-839, SCT-1426): wait for it, log who holds
+                    # the locks, and kill a stale holder instead of failing every retry on the lock.
+                    node.remoter.sudo(apt_cmd("update", **UPGRADE_APT_LOCK_KWARGS), retry=3, timeout=PKG_TIMEOUT)
+                    download_then_install(
+                        node,
+                        lambda flag: apt_cmd(f"dist-upgrade {scylla_pkg_ver} -y {flag}", **UPGRADE_APT_LOCK_KWARGS),
                     )
 
         node.remoter.sudo(
@@ -454,14 +607,21 @@ class UpgradeTest(FillDatabaseData, loader_utils.LoaderUtilsMixin):
             node.upgrade_system()
 
         def wait_for_package_manager(node):
+            # sudo: a non-root fuser can't see the root package manager holding the lock
             if node.distro.is_rhel_like:
-                lock_file = "/var/run/yum.pid"
+                # dnf (yum on RHEL 8+) never creates /var/run/yum.pid and keeps no lock file open
+                # for fuser, so wait for the process itself
+                wait_cmd = (
+                    'pgrep -a -x "yum|dnf|dnf5" || true; while pgrep -x "yum|dnf|dnf5" >/dev/null; do sleep 10; done'
+                )
             elif node.distro.is_sles:
-                lock_file = "/run/zypp.pid"
+                wait_cmd = "while fuser /run/zypp.pid >/dev/null 2>&1; do sleep 10; done"
             else:
-                lock_file = "/var/lib/dpkg/lock-frontend"
+                # all the apt locks, logs who holds them; fails when they are still held after the wait,
+                # like the loops above fail on the remoter timeout
+                wait_cmd = f"{apt_lock_wait(lock_timeout=9 * 60)}; ! fuser {' '.join(APT_LOCK_FILES)} >/dev/null 2>&1"
             self.log.warning("OS upgrade timed out on %s, waiting for package manager to finish...", node.name)
-            node.remoter.run(f"while fuser {lock_file} >/dev/null 2>&1; do sleep 10; done", timeout=10 * 60)
+            node.remoter.sudo(f"bash -c '{wait_cmd}'", timeout=10 * 60)
             self.log.info("OS upgrade on %s completed after initial timeout", node.name)
 
         if not self.params.get("upgrade_node_system"):
@@ -524,29 +684,20 @@ class UpgradeTest(FillDatabaseData, loader_utils.LoaderUtilsMixin):
 
             if node.distro.is_rhel_like:
                 node.remoter.run(r"sudo yum remove scylla\* -y", retry=3)
-                node.remoter.run(rf"sudo yum install {scylla_pkg_ver} -y", retry=3, timeout=600)
+                download_then_install(node, lambda flag: f"yum install {scylla_pkg_ver} -y {flag}")
             else:
-                # Use apt_cmd() (as done elsewhere, e.g. BaseNode.install_package() /
-                # upgrade_manager_agent()) so that a retry after an SSH timeout waits for
-                # the dpkg frontend lock (DPkg::Lock::Timeout) instead of immediately
-                # failing while a previous apt-get process is still running and holding it.
-                # See SCT-839.
+                # Same as the upgrade: a retry may find the previous apt-get still holding the locks.
                 node.remoter.sudo(apt_cmd(r"remove scylla\* -y"), retry=3)
-                install_cmd = apt_cmd(
-                    f"install {scylla_pkg_ver} -y",
-                    options={"DPkg::Lock::Timeout": "300"},
-                )
-                node.remoter.sudo(
-                    f"DEBIAN_FRONTEND=noninteractive {install_cmd}",
-                    retry=3,
-                    timeout=600,
+                download_then_install(
+                    node, lambda flag: apt_cmd(f"install {scylla_pkg_ver} -y {flag}", **UPGRADE_APT_LOCK_KWARGS)
                 )
             recover_conf(node)
             node.remoter.run("sudo systemctl daemon-reload")
         elif self.upgrade_rollback_mode == "minor_release":
-            node.remoter.run(r"sudo yum downgrade scylla\*%s-\* -y" % self.orig_ver.split("-")[0], retry=3, timeout=600)
+            downgrade_ver = self.orig_ver.split("-")[0]
+            download_then_install(node, lambda flag: rf"yum downgrade scylla\*{downgrade_ver}-\* -y {flag}")
         else:
-            node.remoter.run(r"sudo yum downgrade scylla\* -y", retry=3, timeout=600)
+            download_then_install(node, lambda flag: rf"yum downgrade scylla\* -y {flag}")
             recover_conf(node)
             node.remoter.run("sudo systemctl daemon-reload")
 
@@ -590,7 +741,7 @@ class UpgradeTest(FillDatabaseData, loader_utils.LoaderUtilsMixin):
 
     def get_highest_supported_sstable_version(self):
         """
-        find the highest sstable format version supported in the cluster
+        Find the highest sstable format version supported in the cluster
 
         :return:
         """
@@ -724,7 +875,8 @@ class UpgradeTest(FillDatabaseData, loader_utils.LoaderUtilsMixin):
     @staticmethod
     def shuffle_nodes_and_alternate_dcs(nodes: List[BaseNode]) -> List[BaseNode]:
         """Shuffles provided nodes based on dc (alternates dc's).
-        based on https://stackoverflow.com/a/21482016/3891194"""
+        based on https://stackoverflow.com/a/21482016/3891194
+        """
         dc_nodes = {}
         for node in nodes:
             dc_nodes.setdefault(node.dc_idx, []).append(node)
@@ -765,6 +917,9 @@ class UpgradeTest(FillDatabaseData, loader_utils.LoaderUtilsMixin):
         write_stress_during_entire_test = self.params.get("write_stress_during_entire_test")
         entire_write_cs_thread_pools = self._run_all_stress_cmds(
             [], params={"stress_cmd": write_stress_during_entire_test}
+        )
+        entire_write_keepers = self._keep_alive(
+            write_stress_during_entire_test, entire_write_cs_thread_pools, self._relaunch_all_stress_cmds
         )
 
         # Let to write_stress_during_entire_test complete the schema changes
@@ -885,6 +1040,9 @@ class UpgradeTest(FillDatabaseData, loader_utils.LoaderUtilsMixin):
             self.actions_log.info("Starting read workload for 60m")
             stress_cmd_read_60m = self.params.get("stress_cmd_read_60m")
             read_60m_cs_thread_pools = self._run_all_stress_cmds([], params={"stress_cmd": stress_cmd_read_60m})
+            read_60m_keepers = self._keep_alive(
+                stress_cmd_read_60m, read_60m_cs_thread_pools, self._relaunch_all_stress_cmds
+            )
             self.actions_log.info("Waiting 60s for cassandra-stress to start before rollback")
             time.sleep(60)
 
@@ -918,11 +1076,7 @@ class UpgradeTest(FillDatabaseData, loader_utils.LoaderUtilsMixin):
         self.actions_log.info("Step6 - Verify stress results after upgrade ")
         self.actions_log.info("Waiting for stress threads to complete after upgrade")
         # wait for the 60m read workload to finish
-        for pool in read_60m_cs_thread_pools:
-            self.verify_stress_thread(pool)
-
-        for pool in entire_write_cs_thread_pools:
-            self.verify_stress_thread(pool)
+        finish_all(read_60m_keepers + entire_write_keepers)
 
         self.actions_log.info("Step7 - Upgrade sstables to latest supported version ")
         # figure out what is the last supported sstable version
@@ -1071,6 +1225,23 @@ class UpgradeTest(FillDatabaseData, loader_utils.LoaderUtilsMixin):
         self.rollback_node(node, upgrade_sstables=self.params.get("upgrade_sstables"))
         node.check_node_health()
 
+    def _keep_alive(self, stress_cmds, pools: list, relaunch) -> list[StressKeepAlive]:
+        """Wrap the thread pools of a during-upgrade workload so that finish() waits for them.
+
+        With keep_stress_alive_during_upgrade, a command that ends early is rerun in timed passes
+        until finish(). This needs one pool per command, so with stress_multiplier the pools are
+        only verified: a rerun would multiply its command again.
+        """
+        commands = [stress_cmds] if isinstance(stress_cmds, str) else list(stress_cmds or [])
+        one_pool_per_command = (self.params.get("stress_multiplier") or 1) <= 1 and len(commands) == len(pools)
+        if self.params.get("keep_stress_alive_during_upgrade") and one_pool_per_command:
+            return [StressKeepAlive(self, command, [pool], relaunch) for command, pool in zip(commands, pools)]
+        return [StressKeepAlive(self, "", [pool], None) for pool in pools]
+
+    def _relaunch_all_stress_cmds(self, stress_cmd: str) -> list:
+        """Start one more pass of a stress command the way test_rolling_upgrade starts its workloads."""
+        return self._run_all_stress_cmds([], params={"stress_cmd": [stress_cmd]})
+
     def _run_stress_workload(
         self,
         workload_name: str,
@@ -1154,6 +1325,11 @@ class UpgradeTest(FillDatabaseData, loader_utils.LoaderUtilsMixin):
         step = itertools_count(start=1)
         self._run_stress_workload("stress_before_upgrade", wait_for_finish=True)
         stress_thread_pools = self._run_stress_workload("stress_during_entire_upgrade", wait_for_finish=False)
+        keepers = self._keep_alive(
+            self.params.get("stress_during_entire_upgrade"),
+            stress_thread_pools,
+            lambda cmd: [self.run_stress_thread(stress_cmd=cmd)],
+        )
 
         # generate random order to upgrade
         nodes_to_upgrade = self.shuffle_nodes_and_alternate_dcs(list(self.db_cluster.nodes))
@@ -1181,8 +1357,7 @@ class UpgradeTest(FillDatabaseData, loader_utils.LoaderUtilsMixin):
         self.validate_limited_voters_feature_enabled()
 
         self.actions_log.info("Waiting for stress_during_entire_upgrade to finish")
-        for stress_thread_pool in stress_thread_pools:
-            self.verify_stress_thread(stress_thread_pool)
+        finish_all(keepers)
 
         self._run_stress_workload("stress_after_cluster_upgrade", wait_for_finish=True)
 

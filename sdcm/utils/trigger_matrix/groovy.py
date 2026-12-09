@@ -19,7 +19,8 @@ Builds are scheduled through /scriptText rather than the REST build API, which o
 The script text is an f-string with literal Groovy braces doubled, and job names and parameter
 values are interpolated into single-quoted Groovy literals -- see `_escape_groovy_string`.
 Jenkins is the only thing that parses the result, so `unit_tests/trigger_matrix/test_groovy.py`
-covers the escaping, both cause branches, both output branches and brace balance."""
+covers the escaping, both cause branches, both output branches and brace balance.
+"""
 
 import logging
 import os
@@ -28,8 +29,13 @@ logger = logging.getLogger(__name__)
 
 
 def _escape_groovy_string(value: str) -> str:
-    """Escape a value for embedding in a Groovy single-quoted string literal."""
-    return value.replace("\\", "\\\\").replace("'", "\\'")
+    """Escape a value for embedding in a Groovy single-quoted string literal.
+
+    A single-quoted literal cannot span lines, so a line break in a value (for example the two
+    variables of `extra_environment_variables`) is written as an escape sequence. Groovy turns it
+    back into the line break, so the job gets the value unchanged.
+    """
+    return value.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r")
 
 
 def _build_trigger_groovy(job_name: str, parameters: dict, return_queue_url: bool = False) -> str:
@@ -75,15 +81,12 @@ def cause = new hudson.model.Cause.RemoteCause('trigger-matrix', 'Triggered via 
 """
 
     if return_queue_url:
-        # Return the queue item URL for wait-mode polling via _wait_for_build_start()
+        # Return the queue item URL for wait-mode polling via _wait_for_build_start(). The item
+        # is the one this script queued: searching the queue for the job could find another
+        # build of the same job, or nothing once the build has started.
         output_section = """
 def rootUrl = Jenkins.instance.rootUrl ?: ''
-def queueItem = Jenkins.instance.queue.getItems().find { it.task == targetJob }
-if (queueItem) {
-    println "TRIGGERED:${rootUrl}queue/item/${queueItem.id}/"
-} else {
-    println "TRIGGERED:${targetJob.getAbsoluteUrl()}"
-}
+println "TRIGGERED:${rootUrl}queue/item/${queueItem.id}/"
 """
     else:
         output_section = """
@@ -107,10 +110,10 @@ if (params) {{
 }}
 actions.add(new CauseAction(cause))
 
-def future = targetJob.scheduleBuild2(0, actions.toArray(new Action[0]))
-if (future != null) {{
+def queueItem = targetJob.isBuildable() ? Jenkins.instance.queue.schedule2(targetJob, 0, actions).item : null
+if (queueItem != null) {{
 {output_section}
 }} else {{
-    println "ERROR: scheduleBuild2 returned null for {escaped_job_name}"
+    println "ERROR: build was not queued for {escaped_job_name}"
 }}
 """

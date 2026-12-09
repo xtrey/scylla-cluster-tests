@@ -1,5 +1,9 @@
 #!groovy
 
+// keep these in the script binding (no `def`) so call() and post{} can read them; log collection
+// and cleanup default to 30 minutes so they still run when 'Get test duration' fails
+(testDuration, testRunTimeout, runnerTimeout, collectLogsTimeout, resourceCleanupTimeout) = [0,0,0,30,30]
+
 def call(Map pipelineParams) {
     def builder = getJenkinsLabels(pipelineParams.backend, pipelineParams.region)
     pipeline {
@@ -168,7 +172,7 @@ def call(Map pipelineParams) {
                     script {
                         wrap([$class: 'BuildUser']) {
                             dir('scylla-cluster-tests') {
-                                timeout(time: 5, unit: 'MINUTES') {
+                                timeout(time: 10, unit: 'MINUTES') {
                                     createSctRunner(params, runnerTimeout , builder.region)
                                 }
                             }

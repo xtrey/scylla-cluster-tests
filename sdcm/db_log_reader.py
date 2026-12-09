@@ -17,13 +17,13 @@ import logging
 import os
 import re
 from functools import cached_property
-from multiprocessing import Process, Event, Queue
+from multiprocessing import Event, Process, Queue
 from typing import Optional
 
 from sdcm.remote.base import CommandRunner
 from sdcm.sct_events import Severity
-from sdcm.sct_events.base import LogEvent
-from sdcm.sct_events.database import get_pattern_to_event_to_func_mapping, BACKTRACE_RE
+from sdcm.sct_events.base import LogEvent, find_log_event
+from sdcm.sct_events.database import BACKTRACE_RE, get_pattern_to_event_to_func_mapping
 from sdcm.sct_events.decorators import raise_event_on_failure
 from sdcm.utils.common import make_threads_be_daemonic_by_default
 
@@ -94,13 +94,12 @@ class DbLogReader(Process):
         """Check if backtrace decoding should be skipped for this event.
 
         Returns True if the event should skip decoding based on:
-        1. backtrace_stall_decoding=False and event is REACTOR_STALLED
+        1. backtrace_stall_decoding=False and event is REACTOR_STALLED or TOPOLOGY_BARRIER_STALL
         2. backtrace_decoding_disable_regex matches the event type
         """
-
-        # Check if reactor stall decoding is disabled
-        if not self._backtrace_stall_decoding and event.type == "REACTOR_STALLED":
-            LOGGER.debug("Skipping backtrace decoding for reactor stall event (backtrace_stall_decoding=False)")
+        # Check if stall decoding is disabled
+        if not self._backtrace_stall_decoding and event.type in ("REACTOR_STALLED", "TOPOLOGY_BARRIER_STALL"):
+            LOGGER.debug("Skipping backtrace decoding for stall event (backtrace_stall_decoding=False)")
             return True
 
         # Check if event type matches the disable regex
@@ -114,7 +113,6 @@ class DbLogReader(Process):
 
     def _read_and_publish_events(self) -> None:  # noqa: PLR0912
         """Search for all known patterns listed in `sdcm.sct_events.database.SYSTEM_ERROR_EVENTS'."""
-
         backtraces = []
         index = 0
 
@@ -159,14 +157,17 @@ class DbLogReader(Process):
                         LOGGER.debug("Found build-id: %s", self._build_id)
 
                     one_line_backtrace = []
-                    if ("backtrace:" in line.lower() or "report: at" in line.lower()) and "0x" in line:
+                    if (
+                        any(marker in line.lower() for marker in ("backtrace:", "report: at", "released at:"))
+                        and "0x" in line
+                    ):
                         # This part handles the backtrases are printed in one line.
                         # Example:
                         # [shard 2] seastar - Exceptional future ignored: exceptions::mutation_write_timeout_exception
                         # (Operation timed out for system.paxos - received only 0 responses from 1 CL=ONE.),
                         # backtrace:   0x3316f4d#012  0x2e2d177#012  0x189d397#012  0x2e76ea0#012  0x2e770af#012
                         # 0x2eaf065#012  0x2ebd68c#012  0x2e48d5d#012  /opt/scylladb/libreloc/libpthread.so.0+0x94e1#012
-                        splitted_line = re.split("backtrace:|report: at", line, flags=re.IGNORECASE)
+                        splitted_line = re.split("backtrace:|report: at|released at:", line, flags=re.IGNORECASE)
                         for trace_line in splitted_line[1].split():
                             if trace_line.startswith("0x") or "scylladb/lib" in trace_line:
                                 one_line_backtrace.append(trace_line)
@@ -185,19 +186,12 @@ class DbLogReader(Process):
                             item.period_func(match=event_match)
                             break
 
-                    skip_to_next_line = False
-                    # for each line use all regexes to match, and if found send an event
-                    for pattern, event in self._system_event_patterns:
-                        if pattern.search(line):
-                            if event.severity == Severity.SUPPRESS:
-                                skip_to_next_line = True
-                                break
-                            cloned_event = event.clone().add_info(node=self._node_name, line_number=index, line=line)
-                            backtraces.append(dict(event=cloned_event, backtrace=[]))
-                            break  # Stop iterating patterns to avoid creating two events for one line of the log
-
-                    if skip_to_next_line:
-                        continue
+                    # one event per line: the first system event pattern matching it
+                    if event := find_log_event(self._system_event_patterns, line):
+                        if event.severity == Severity.SUPPRESS:
+                            continue
+                        cloned_event = event.clone().add_info(node=self._node_name, line_number=index, line=line)
+                        backtraces.append(dict(event=cloned_event, backtrace=[]))
 
                     if one_line_backtrace and backtraces:
                         backtraces[-1]["backtrace"] = one_line_backtrace
@@ -246,9 +240,7 @@ class DbLogReader(Process):
 
     @raise_event_on_failure
     def run(self):
-        """
-        Keep reporting new events from db log, every 30 seconds.
-        """
+        """Keep reporting new events from db log, every 30 seconds."""
         LOGGER.debug(
             "Logging for node %s is started with following configuration:\nsystem_log=%s"
             "\nlog_lines=%s\ndecoding_queue=%s",

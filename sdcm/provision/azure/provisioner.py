@@ -11,6 +11,7 @@
 #
 # Copyright (c) 2022 ScyllaDB
 
+import ipaddress
 import logging
 import string
 import time
@@ -29,22 +30,22 @@ from sdcm.provision.azure.network_security_group_provider import NetworkSecurity
 from sdcm.provision.azure.resource_group_provider import ResourceGroupProvider
 from sdcm.provision.azure.subnet_provider import SubnetProvider
 from sdcm.provision.azure.virtual_machine_provider import (
-    VirtualMachineProvider,
-    DEFAULT_STUCK_VM_TIMEOUT,
     DEFAULT_STUCK_VM_POLL_INTERVAL,
+    DEFAULT_STUCK_VM_TIMEOUT,
+    VirtualMachineProvider,
 )
 from sdcm.provision.azure.virtual_network_provider import VirtualNetworkProvider
-from sdcm.provision.provisioner import (
-    Provisioner,
-    InstanceDefinition,
-    VmInstance,
-    PricingModel,
-    OperationPreemptedError,
-    ProvisionError,
-    StuckVMProvisioningError,
-    ProvisionUnrecoverableError,
-)
 from sdcm.provision.network_configuration import DEFAULT_AZURE_SUBNET_NAME
+from sdcm.provision.provisioner import (
+    InstanceDefinition,
+    OperationPreemptedError,
+    PricingModel,
+    Provisioner,
+    ProvisionError,
+    ProvisionUnrecoverableError,
+    StuckVMProvisioningError,
+    VmInstance,
+)
 from sdcm.provision.security import ScyllaOpenPorts
 from sdcm.sct_events import Severity
 from sdcm.sct_events.system import InstanceProvisionStuckEvent
@@ -55,7 +56,7 @@ LOGGER = logging.getLogger(__name__)
 DEFAULT_STUCK_VM_RECREATE_ATTEMPTS = 3
 DEFAULT_STUCK_VM_TOTAL_TIMEOUT = 4500
 
-# SCT carves one 10.0.<index>.0/24 out of the test VNet's 10.0.0.0/16 per network interface, and
+# SCT carves one /24 per network interface out of the test VNet's first address prefix, and
 # Azure itself caps a VM at 8 NICs, so anything above that cannot be provisioned in any case.
 AZURE_SUPPORTED_NETWORK_INTERFACES = 8
 
@@ -149,8 +150,8 @@ class AzureProvisioner(Provisioner):
     ) -> List["AzureProvisioner"]:
         """Discovers provisioners for in each region for given test id.
 
-        If test_id is not provided, it discovers all related to SCT provisioners."""
-
+        If test_id is not provided, it discovers all related to SCT provisioners.
+        """
         all_resource_groups: List[ResourceGroup] = [
             rg
             for rg in azure_service.resource.resource_groups.list()
@@ -176,14 +177,16 @@ class AzureProvisioner(Provisioner):
     ) -> VmInstance:
         """Create virtual machine in provided region, specified by InstanceDefinition.
 
-        Set definition.user_data to empty string when using specialized image."""
+        Set definition.user_data to empty string when using specialized image.
+        """
         return self.get_or_create_instances(definitions=[definition], pricing_model=pricing_model)[0]
 
     def get_or_create_instances(
         self, definitions: List[InstanceDefinition], pricing_model: PricingModel = PricingModel.SPOT
     ) -> List[VmInstance]:
         """Create a set of instances specified by a list of InstanceDefinition.
-        If instances already exist, returns them."""
+        If instances already exist, returns them.
+        """
         definitions_to_provision = [definition for definition in definitions if definition.name not in self._cache]
         if definitions_to_provision:
             v_ms = self._provision_with_stuck_recreate(definitions_to_provision, pricing_model)
@@ -274,7 +277,11 @@ class AzureProvisioner(Provisioner):
 
         self._rg_provider.get_or_create()
         sec_group_id = self._network_sec_group_provider.get_or_create(security_rules=ScyllaOpenPorts).id
-        vnet_name = self._vnet_provider.get_or_create(ipv6=self._ipv6_enabled).name
+        vnet = self._vnet_provider.get_or_create(ipv6=self._ipv6_enabled)
+        vnet_name = vnet.name
+        address_space = next(
+            prefix for prefix in vnet.address_space.address_prefixes if ipaddress.ip_network(prefix).version == 4
+        )
 
         subnet_ids = [
             self._subnet_provider.get_or_create(
@@ -283,6 +290,7 @@ class AzureProvisioner(Provisioner):
                 subnet_name=interface["subnet"],
                 index=index,
                 ipv6=interface["ipv6"],
+                address_space=address_space,
             ).id
             for index, interface in enumerate(self._network_interfaces)
         ]
@@ -426,6 +434,14 @@ class AzureProvisioner(Provisioner):
         instance = self._vm_to_instance(self._vm_provider.add_tags(name, tags))
         self._cache[name] = instance
         LOGGER.info("Added tags '%s' to intance '%s'", tags, name)
+
+    def was_reclaimed(self, name: str) -> bool:
+        # SCT creates spot VMs with evictionPolicy=Delete: an evicted VM is being deleted, or is gone.
+        try:
+            v_m = self._azure_service.compute.virtual_machines.get(self._resource_group_name, name)
+        except ResourceNotFoundError:
+            return True
+        return v_m.provisioning_state == "Deleting"
 
     def run_command(self, name: str, command: str) -> Result:
         """Runs command on instance."""

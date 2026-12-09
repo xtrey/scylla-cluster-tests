@@ -11,25 +11,33 @@
 #
 # Copyright (c) 2020 ScyllaDB
 
+import json
 import os
 import re
+import tempfile
 import time
-import json
 from abc import abstractmethod
-from typing import List, Optional, Dict
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from functools import cached_property
-from threading import Thread, Event
-from dataclasses import dataclass
 from pathlib import Path
-from contextlib import contextmanager
+from threading import Event, Thread
+from typing import Dict, List, Optional
+
+from botocore.exceptions import BotoCoreError, ClientError
 
 from sdcm.log import SDCMAdapter
 from sdcm.remote import NETWORK_EXCEPTIONS
-from sdcm.utils.decorators import timeout
-from sdcm.utils.version_utils import get_systemd_version
-from sdcm.sct_events.system import CoreDumpEvent
 from sdcm.sct_events.decorators import raise_event_on_failure
+from sdcm.sct_events.system import CoreDumpEvent
+from sdcm.utils.curl import curl_with_retry
+from sdcm.utils.decorators import timeout
+from sdcm.utils.gce_utils import COREDUMP_BUCKET, sign_coredump_upload_url
+from sdcm.utils.version_utils import get_systemd_version
+
+# shared with customers, 14 days retention; used only by runs without SCT credentials
+PUBLIC_COREDUMP_BUCKET = "upload.scylladb.com"
 
 
 @dataclass
@@ -113,9 +121,7 @@ class CoredumpThreadBase(Thread):
 
     @raise_event_on_failure
     def run(self):
-        """
-        Keep reporting new coredumps found, every 30 seconds.
-        """
+        """Keep reporting new coredumps found, every 30 seconds."""
         exceptions_count = 0
         while not self.termination_event.wait(self.lookup_period) or self.in_progress:
             try:
@@ -153,9 +159,7 @@ class CoredumpThreadBase(Thread):
     def _process_coredumps(
         self, in_progress: List[CoreDumpInfo], completed: List[CoreDumpInfo], uploaded: List[CoreDumpInfo]
     ):
-        """
-        Get core files from node and report them
-        """
+        """Get core files from node and report them"""
         if not in_progress:
             return
         for core_info in in_progress.copy():
@@ -210,14 +214,37 @@ class CoredumpThreadBase(Thread):
         coredump = core_info.corefile
         coredump = self._pack_coredump(coredump)
         coredump_id = os.path.basename(coredump)[:-3]
-        upload_url = f"upload.scylladb.com/{coredump_id}/{os.path.basename(coredump)}"
-        self.log.info("Uploading coredump %s to %s", coredump, upload_url)
-        self.node.remoter.run(
-            "sudo curl --request PUT --fail --show-error --upload-file '%s' 'https://%s'" % (coredump, upload_url)
+        blob_name = f"{coredump_id}/{os.path.basename(coredump)}"
+        try:
+            put_url = sign_coredump_upload_url(blob_name)
+            object_path = f"{COREDUMP_BUCKET}/{blob_name}"
+        except (BotoCoreError, ClientError) as exc:
+            # runs that can't read the SCT KeyStore (local or bring-your-own credentials, or a KeyStore error) can't
+            # sign, so they fall back to the public upload bucket, which takes anonymous uploads but keeps them 14 days
+            self.log.warning("Can't sign a coredump upload URL (%s), uploading to %s", exc, PUBLIC_COREDUMP_BUCKET)
+            object_path = f"{PUBLIC_COREDUMP_BUCKET}/{blob_name}"
+            put_url = f"https://{object_path}"
+        self.log.info("Uploading coredump %s to gs://%s", coredump, object_path)
+        # the signed URL is a write credential, so it goes to curl in a config file: a command line ends up in
+        # log lines and exceptions (SSH timeouts, docker exec errors), even with verbose=False
+        curl_config = f"/tmp/{os.path.basename(coredump)}.curl"
+        with tempfile.NamedTemporaryFile("w", suffix=".curl") as local_config:
+            local_config.write(f'url = "{put_url}"\n')
+            local_config.flush()
+            self.node.remoter.send_files(src=local_config.name, dst=curl_config)
+        # the URL comes from --config; a large core gets up to an hour, and each try re-sends the whole file.
+        # A retried PUT overwrites the same object, so retrying on every error is safe
+        curl = curl_with_retry(
+            "",
+            retry=3,
+            max_time=3600,
+            fail_early=True,
+            extra_flags=f"--show-error --request PUT --upload-file '{coredump}' --config {curl_config}",
         )
-        download_url = "https://storage.cloud.google.com/%s" % upload_url
+        self.node.remoter.run(f"sudo {curl.strip()}; rc=$?; rm -f {curl_config}; exit $rc")
+        download_url = f"https://storage.cloud.google.com/{object_path}"
         self.log.info("You can download it by %s (available for ScyllaDB employee)", download_url)
-        download_instructions = f"gsutil cp gs://{upload_url} ."
+        download_instructions = f"gsutil cp gs://{object_path} ."
 
         coredump = Path(coredump)
         if coredump.suffix == ".zst":
@@ -307,8 +334,19 @@ class CoredumpThreadBase(Thread):
     def update_coredump_info_with_more_information(self, core_info: CoreDumpInfo):
         pass
 
+    @property
+    def _coredumpctl_since(self) -> str:
+        """The coredumpctl option that skips the cores dumped before this run started on the host.
+
+        A host that outlives the run (bare metal) keeps the cores of everything that ran on it before, which are not
+        this run's to report, and whose PIDs a core of this run may reuse.
+        """
+        return f" --since={self.node.journal_since}" if self.node.journal_since else ""
+
     def _get_core_by_pid(self, pid: str) -> Optional[dict]:
-        result = self.node.remoter.sudo(f"coredumpctl list {pid} -q --json=short", verbose=False, ignore_status=True)
+        result = self.node.remoter.sudo(
+            f"coredumpctl list{self._coredumpctl_since} {pid} -q --json=short", verbose=False, ignore_status=True
+        )
         if not result.ok:
             self.log.warning(
                 f"""Failed to get coredump info for pid {pid}:
@@ -383,7 +421,9 @@ class CoredumpExportSystemdThread(CoredumpThreadBase):
         self.node.remoter.sudo(f"rm -f {link_path}", ignore_status=True)
 
     def get_list_of_cores_json(self) -> Optional[List[CoreDumpInfo]]:
-        result = self.node.remoter.run("sudo coredumpctl -q --json=short", verbose=False, ignore_status=True)
+        result = self.node.remoter.run(
+            f"sudo coredumpctl{self._coredumpctl_since} -q --json=short", verbose=False, ignore_status=True
+        )
         if not result.ok:
             return []
 
@@ -405,9 +445,7 @@ class CoredumpExportSystemdThread(CoredumpThreadBase):
         return pid_list
 
     def _wait_for_pending_coredumps(self):
-        """
-        Check for active coredumps being created by waiting for systemd-coredump@ to stop running.
-        """
+        """Check for active coredumps being created by waiting for systemd-coredump@ to stop running."""
         result = self.node.remoter.run(
             'systemctl list-units --type=service --state=running | grep -q "systemd-coredump@"',
             verbose=False,
@@ -431,7 +469,7 @@ class CoredumpExportSystemdThread(CoredumpThreadBase):
             return self.get_list_of_cores_json()
 
         result = self.node.remoter.run(
-            "sudo coredumpctl --no-pager --no-legend 2>&1", verbose=False, ignore_status=True
+            f"sudo coredumpctl{self._coredumpctl_since} --no-pager --no-legend 2>&1", verbose=False, ignore_status=True
         )
         if "No coredumps found" in result.stdout or not result.ok:
             return []
@@ -543,7 +581,7 @@ class CoredumpExportSystemdThread(CoredumpThreadBase):
         )
 
     def _filter_out_modules_info(self, core_info: str) -> List[str]:
-        """filters all lines between 'Found module' and 'Stack trace of' lines."""
+        """Filters all lines between 'Found module' and 'Stack trace of' lines."""
         lines = core_info.splitlines()
         removed_lines = []
         filtered_lines = []
@@ -568,7 +606,9 @@ class CoredumpExportSystemdThread(CoredumpThreadBase):
         :return: list[str]
         """
         output = self.node.remoter.run(
-            f"sudo coredumpctl info --no-pager --no-legend {core_info.pid}", verbose=False, ignore_status=False
+            f"sudo coredumpctl info{self._coredumpctl_since} --no-pager --no-legend {core_info.pid}",
+            verbose=False,
+            ignore_status=False,
         )
         return self._filter_out_modules_info(output.stdout + output.stderr)
 

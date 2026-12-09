@@ -11,38 +11,39 @@
 #
 # Copyright (c) 2021 ScyllaDB
 
-from functools import cached_property
-import time
-import logging
 import datetime
+import logging
 import re
 import shlex
-from packaging.version import Version
+import time
+from contextlib import contextmanager
+from functools import cached_property
 from pathlib import Path
 from re import findall
-from textwrap import dedent
 from statistics import mean
-from contextlib import contextmanager
+from textwrap import dedent
 
 from invoke.exceptions import Failure as InvokeFailure
+from packaging.version import Version
 
-from sdcm.remote.libssh2_client.exceptions import Failure as Libssh2Failure
 from sdcm import wait
 from sdcm.mgmt.common import (
-    TaskStatus,
-    TERMINAL_TASK_STATUSES,
-    ScyllaManagerError,
-    HostStatus,
-    HostSsl,
-    HostRestStatus,
-    duration_to_timedelta,
     DEFAULT_TASK_TIMEOUT,
+    TERMINAL_TASK_STATUSES,
+    HostRestStatus,
+    HostSsl,
+    HostStatus,
+    RepairIncrementalMode,
+    ScyllaManagerError,
+    TaskStatus,
+    duration_to_timedelta,
     parse_size_to_bytes,
 )
 from sdcm.provision.helpers.certificate import TLSAssets
+from sdcm.remote.libssh2_client.exceptions import Failure as Libssh2Failure
 from sdcm.utils.context_managers import DbNodeLogger
-from sdcm.utils.decorators import retrying
 from sdcm.utils.database_query_utils import is_system_keyspace
+from sdcm.utils.decorators import retrying
 from sdcm.utils.replication_strategy_utils import ReplicationStrategy
 from sdcm.utils.version_utils import ComparableScyllaVersion
 from sdcm.wait import WaitForTimeoutError
@@ -68,6 +69,10 @@ class ScyllaManagerBase:
 
     def get_property(self, parsed_table, column_name):
         return self.sctool.get_table_value(parsed_table=parsed_table, column_name=column_name, identifier=self.id)
+
+
+class BackupStageNotReachedError(Exception):
+    """Raised by the backup stage poll to let `retrying` try again."""
 
 
 class ManagerTask:
@@ -124,9 +129,7 @@ class ManagerTask:
 
     @property
     def history(self):
-        """
-        Gets the task's history table
-        """
+        """Gets the task's history table"""
         # ╭──────────────────────────────────────┬────────────────────────┬────────────────────────┬──────────┬───────╮
         # │ id                                   │ start time             │ end time               │ duration │ status│
         # ├──────────────────────────────────────┼────────────────────────┼────────────────────────┼──────────┼───────┤
@@ -168,9 +171,7 @@ class ManagerTask:
 
     @property
     def next_run(self):
-        """
-        Gets the task's next run value
-        """
+        """Gets the task's next run value"""
         # ╭──────────────────────────────────────────────────┬───────────────────────────────┬──────┬────────────┬────────╮
         # │ task                                             │ next run                      │ ret. │ properties │ status │
         # ├──────────────────────────────────────────────────┼───────────────────────────────┼──────┼────────────┼────────┤
@@ -191,9 +192,7 @@ class ManagerTask:
 
     @staticmethod
     def get_max_date(date_list):
-        """
-        Receives a list of date strings and returns the string of the latest date string
-        """
+        """Receives a list of date strings and returns the string of the latest date string"""
         time_format = "%d %b %y %H:%M:%S"
         converted_max_date = datetime.datetime(1970, 1, 3, 0, 0, 0)
         timezone = date_list[0][date_list[0].rindex(" ") + 1 :]
@@ -204,9 +203,7 @@ class ManagerTask:
 
     @property
     def status(self) -> str:
-        """
-        Gets the task's status
-        """
+        """Gets the task's status"""
         cmd = f"tasks -c {self.cluster_id}"
         # expecting output of:
         # ╭─────────────────────────────────────────────┬───────────────────────────────┬──────┬────────────┬────────╮
@@ -227,9 +224,7 @@ class ManagerTask:
 
     @property
     def arguments(self) -> str:
-        """
-        Gets the task's arguments
-        """
+        """Gets the task's arguments"""
         res = self.progress_string()
 
         arguments_string = ""  # If arguments parameter doesn't exist, there were no arguments in this task
@@ -287,9 +282,7 @@ class ManagerTask:
 
     @property
     def progress(self) -> str:
-        """
-        Gets the repair task's progress
-        """
+        """Gets the repair task's progress"""
         if self.status in [TaskStatus.NEW, TaskStatus.STARTING]:
             return " 0%"
         res = self.progress_string()
@@ -474,18 +467,65 @@ class BackupTask(ManagerTask):
         LOGGER.debug("Snapshot tag: %s", snapshot_tag)
         return snapshot_tag
 
-    def is_task_in_uploading_stage(self):
-        full_progress_string = self.progress_string(
-            parse_table_res=False, is_verify_errorless_result=True
-        ).stdout.lower()
-        return "uploading data" in full_progress_string.lower()
+    def progress_status(self) -> str:
+        """Returns the lower-cased `Status:` line of `sctool progress`, e.g. `running (uploading data)` or `done`."""
+        output = self.progress_string(parse_table_res=False, is_verify_errorless_result=True).stdout
+        for line in output.splitlines():
+            if line.lower().startswith("status:"):
+                return line.split(":", 1)[1].strip().lower()
+        return ""
 
-    def wait_for_uploading_stage(self, timeout=1440, step=10):
-        text = f"Waiting until backup task: {self.id} starts to upload snapshots"
-        is_status_reached = wait.wait_for(
-            func=self.is_task_in_uploading_stage, step=step, text=text, timeout=timeout, throw_exc=True
+    def progress_state_and_stage(self) -> tuple[str, str]:
+        """Splits the `Status:` line of `sctool progress` into the run state and the backup stage.
+
+        `sctool progress` prints the stage next to every state but NEW and DONE, e.g. `RUNNING (uploading data)`,
+        so the stage is empty for them and for an output without a `Status:` line.
+        """
+        state, _, stage = self.progress_status().partition(" ")
+        return state, stage.strip("()")
+
+    def is_task_in_uploading_stage(self):
+        return self.progress_state_and_stage() == ("running", "uploading data")
+
+    def _wait_for_stage(self, stages: tuple[str, ...], text: str, timeout: int, step: int) -> bool:
+        """Polls `sctool progress` until the run is running in one of the given stages.
+
+        Fails right away once the run is not running anymore, as the awaited stage can't be reached and waiting
+        for the full timeout only hides the actual problem (e.g. an upload that was too fast to catch).
+        An output without a `Status:` line is treated like NEW.
+        """
+
+        @retrying(n=0, sleep_time=step, timeout=timeout, allowed_exceptions=(BackupStageNotReachedError,))
+        def check_stage() -> bool:
+            state, stage = self.progress_state_and_stage()
+            if state == "running" and stage in stages:
+                return True
+            if state not in ("", "new", "starting", "running"):
+                raise ScyllaManagerError(
+                    f"{text}: the task is '{state} ({stage})', so the stage can't be reached anymore"
+                )
+            raise BackupStageNotReachedError(f"{text}: current status '{state} ({stage})'")
+
+        return check_stage()
+
+    def wait_for_uploading_stage(self, timeout=1440, step=1):
+        text = f"Waiting until backup task {self.id} starts to upload snapshots"
+        return self._wait_for_stage(stages=("uploading data",), text=text, timeout=timeout, step=step)
+
+    def wait_for_started_upload_stage(self, timeout=1440, step=1):
+        """Waits until the run started uploading data, so it can be stopped and resumed with the same snapshot."""
+        # Stage names as printed by `sctool progress` (managerclient BackupStageName), in execution order, starting
+        # from the data upload. Every one of them is resumable in Scylla Manager, so a run stopped from the data
+        # upload on is resumed with the same snapshot on the next start.
+        stages = (
+            "uploading data",
+            "moving manifests",
+            "setting retention locks",
+            "migrating legacy metadata",
+            "retention",
         )
-        return is_status_reached
+        text = f"Waiting until backup task {self.id} starts to upload data"
+        return self._wait_for_stage(stages=stages, text=text, timeout=timeout, step=step)
 
     def delete_backup_snapshot(self, snapshot_tag: str | None = None):
         if snapshot_tag is None:
@@ -868,6 +908,7 @@ class ManagerCluster(ScyllaManagerBase):
         cron=None,
         start_date=None,
         ignore_down_hosts=False,
+        incremental_mode: RepairIncrementalMode | None = None,
     ):
         # the interval string:
         # Amount of time after which a successfully completed task would be run again. Supported time units include:
@@ -896,6 +937,8 @@ class ManagerCluster(ScyllaManagerBase):
             cmd += " --cron '{}' ".format(" ".join(cron))
         if ignore_down_hosts:
             cmd += " --ignore-down-hosts"
+        if incremental_mode is not None:
+            cmd += f" --incremental-mode {incremental_mode}"
 
         with DbNodeLogger([self.manager_node], f"start scylla-manager task {cmd}", target_node=self.manager_node):
             res = self.sctool.run(cmd=cmd, parse_table_res=False)
@@ -972,10 +1015,7 @@ class ManagerCluster(ScyllaManagerBase):
         return self.sctool.parse_snapshot_tags_from_backup_list(parsed_table)
 
     def delete(self):
-        """
-        $ sctool cluster delete
-        """
-
+        """$ sctool cluster delete"""
         cmd = f"cluster delete -c {self.id}"
         self.sctool.run(cmd=cmd, is_verify_errorless_result=True)
 
@@ -1018,17 +1058,13 @@ class ManagerCluster(ScyllaManagerBase):
 
     @property
     def _cluster_list(self):
-        """
-        Gets the Manager's Cluster list
-        """
+        """Gets the Manager's Cluster list"""
         cmd = "cluster list"
         return self.sctool.run(cmd=cmd, is_verify_errorless_result=True)
 
     @property
     def name(self):
-        """
-        Gets the Cluster name as represented in Manager
-        """
+        """Gets the Cluster name as represented in Manager"""
         # expecting output of:
         # ╭──────────────────────────────────────┬──────┬─────────────╮
         # │ cluster id                           │ name │ host        │
@@ -1042,9 +1078,7 @@ class ManagerCluster(ScyllaManagerBase):
         return self.sctool.run(cmd=cmd, is_verify_errorless_result=True)
 
     def _get_task_list_filtered(self, prefix, task_class):
-        """
-        Gets the Cluster's  Task list
-        """
+        """Gets the Cluster's  Task list"""
         # ╭─────────────────────────────────────────────┬───────────────────────────────┬──────┬────────────┬────────╮
         # │ task                                        │ next run                      │ ret. │ properties │ status │
         # ├─────────────────────────────────────────────┼───────────────────────────────┼──────┼────────────┼────────┤
@@ -1076,10 +1110,7 @@ class ManagerCluster(ScyllaManagerBase):
         )  # return the manager's health-check-task object with the found id
 
     def get_hosts_health(self):  # noqa: PLR0914
-        """
-        Gets the Manager's Cluster Nodes status
-        """
-
+        """Gets the Manager's Cluster Nodes status"""
         # $ sctool status -c bla
         # Datacenter: dc1
         # ╭────┬─────────────────────────┬───────────┬────────────────┬──────────────────────────────────────╮
@@ -1210,9 +1241,7 @@ class ScyllaManagerTool(ScyllaManagerBase):
 
     @property
     def cluster_list(self):
-        """
-        Gets the Manager's Cluster list
-        """
+        """Gets the Manager's Cluster list"""
         cmd = "cluster list"
         return self.sctool.run(cmd=cmd, is_verify_errorless_result=True)
 
@@ -1278,7 +1307,6 @@ class ScyllaManagerTool(ScyllaManagerBase):
           https://manager.docs.scylladb.com/stable/add-a-cluster.html
           https://manager.docs.scylladb.com/stable/sctool#cluster-add
         """
-
         if not any([host, db_cluster]):
             raise ScyllaManagerError("Neither host or db_cluster parameter were given to Manager add_cluster")
 
@@ -1544,7 +1572,6 @@ class SCTool:
         :param identifier:
         :return:
         """
-
         # example expected parsed_table input is:
         # [['Host', 'Status', 'RTT'],
         #  ['18.234.77.216', 'UP', '0.92761'],

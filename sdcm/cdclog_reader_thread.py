@@ -12,16 +12,15 @@
 # Copyright (c) 2020 ScyllaDB
 
 import logging
-import uuid
 import pprint
+import uuid
 from pathlib import Path
-from typing import List, Dict
+from typing import Dict, List
 
 from sdcm.sct_events.loaders import CDCReaderStressEvent
-from sdcm.utils.docker_remote import RemoteDocker
-from sdcm.stress.base import format_stress_cmd_error, DockerBasedStressThread
+from sdcm.stress.base import DockerBasedStressThread, format_stress_cmd_error
 from sdcm.utils.cdc.options import CDC_LOGTABLE_SUFFIX
-
+from sdcm.utils.docker_remote import RemoteDocker
 
 LOGGER = logging.getLogger(__name__)
 
@@ -114,7 +113,7 @@ class CDCLogReaderThread(DockerBasedStressThread):
 
     @staticmethod
     def _parse_cdcreaderstressor_results(lines: List[str]) -> Dict:
-        """parse result of cdcreader results
+        """Parse result of cdcreader results
         lines:
             Results:
             num rows read:  95185
@@ -129,7 +128,7 @@ class CDCLogReaderThread(DockerBasedStressThread):
             latency 99.9%:  88.604671 ms
             latency max:    156.762111 ms
 
-        return
+        Return:
             {
                 "op rate": "1000",
                 "latency min": "0.5",

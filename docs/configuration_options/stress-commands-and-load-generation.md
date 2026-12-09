@@ -26,13 +26,13 @@ Their names describe the *role* in the test (write, read, mixed, prepare, verify
 
 | Tool | Options |
 |---|---|
-| cassandra-stress | cs_user_profiles, prepare_cs_user_profiles, cs_duration, cs_debug, cs_extra_jvm_opts, cs_safepoint_logging, cs_populating_distribution, c_s_driver_version, user_profile_table_count, add_cs_user_profiles_extra_tables, stress_cmd_no_mv_profile |
+| cassandra-stress | cs_user_profiles, prepare_cs_user_profiles, cs_duration, cs_debug, cs_extra_jvm_opts, cs_docker_memory_limit_percent, cs_safepoint_logging, cs_populating_distribution, c_s_driver_version, user_profile_table_count, add_cs_user_profiles_extra_tables, stress_cmd_no_mv_profile |
 | gemini | gemini_cmd, gemini_seed, gemini_schema_url, gemini_table_options, gemini_log_cql_statements |
 | latte | latte_schema_parameters |
 | cdc log reader | stress_cdclog_reader_cmd, stress_cdc_log_reader_batching_enable, store_cdclog_reader_stats_in_es |
 
 Everything else here is loader-side and applies whatever the tool: [`stress_image`](#stress_image), [`bare_loaders`](#bare_loaders),
-[`use_prepared_loaders`](#use_prepared_loaders), [`loader_swap_size`](#loader_swap_size), [`round_robin`](#round_robin), [`region_aware_loader`](#region_aware_loader), [`rack_aware_loader`](#rack_aware_loader),
+[`use_prepared_loaders`](#use_prepared_loaders), [`round_robin`](#round_robin), [`region_aware_loader`](#region_aware_loader), [`rack_aware_loader`](#rack_aware_loader),
 the [`stress_multiplier`](#stress_multiplier) options, [`stress_duration`](#stress_duration), [`prepare_stress_duration`](#prepare_stress_duration) and
 [`stop_test_on_stress_failure`](#stop_test_on_stress_failure).
 
@@ -136,6 +136,17 @@ Extra JVM options passed to cassandra-stress via JVM_OPTS environment variable. 
 **default:** N/A
 
 **type:** str (appendable)
+
+
+<a id="cs_docker_memory_limit_percent"></a>
+
+## **cs_docker_memory_limit_percent** / SCT_CS_DOCKER_MEMORY_LIMIT_PERCENT
+
+Memory limit of each cassandra-stress container, in percent of the loader memory. Use it when cassandra-stress shares a loader with another tool, such as gemini. Each cassandra-stress command runs in its own container with this limit. Use a value from 1 to 100. Empty means no limit. Not supported for k8s backends and prepared loaders.
+
+**default:** N/A
+
+**type:** int
 
 
 <a id="cs_populating_distribution"></a>
@@ -259,17 +270,6 @@ Optional. Allows to pass through custom rune script parameters to the 'latte sch
 **type:** dict | YAML/JSON string → dict
 
 
-<a id="loader_swap_size"></a>
-
-## **loader_swap_size** / SCT_LOADER_SWAP_SIZE
-
-The size of the swap file for the loaders. Its size in bytes calculated by x * 1MB
-
-**default:** N/A
-
-**type:** int
-
-
 <a id="prepare_cs_user_profiles"></a>
 
 ## **prepare_cs_user_profiles** / SCT_PREPARE_CS_USER_PROFILES
@@ -323,6 +323,17 @@ Time to wait for compaction to finish at the end of prepare stage. Use only when
 **default:** N/A
 
 **type:** int
+
+
+<a id="prepare_wait_no_compactions_trigger_major"></a>
+
+## **prepare_wait_no_compactions_trigger_major** / SCT_PREPARE_WAIT_NO_COMPACTIONS_TRIGGER_MAJOR
+
+Trigger a major compaction ('nodetool compact') on every node before waiting for compactions<br>to finish at the end of the prepare stage. When false, only wait for the regular compactions<br>to drain, e.g. the debt of a population which outran compaction.<br>Takes effect only with [`prepare_wait_no_compactions_timeout`](#prepare_wait_no_compactions_timeout).
+
+**default:** True
+
+**type:** bool
 
 
 <a id="prepare_write_cmd"></a>
@@ -693,17 +704,6 @@ Stress command to perform read operations for 10 minutes.
 ## **stress_cmd_read_60m** / SCT_STRESS_CMD_READ_60M
 
 Stress command to perform read operations for 60 minutes.
-
-**default:** N/A
-
-**type:** str | list[str] → list[str] (appendable)
-
-
-<a id="stress_cmd_read_cl_one"></a>
-
-## **stress_cmd_read_cl_one** / SCT_STRESS_CMD_READ_CL_ONE
-
-Stress command to perform read operations with consistency level ONE.
 
 **default:** N/A
 

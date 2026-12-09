@@ -12,7 +12,7 @@
 # Copyright (c) 2021 ScyllaDB
 
 from functools import cached_property
-from typing import Optional, Any, List
+from typing import Any, List, Optional
 
 from pydantic import Field, computed_field
 
@@ -21,13 +21,13 @@ from sdcm.utils.ldap import LDAP_SSH_TUNNEL_LOCAL_PORT, LdapServerType
 
 
 class ScyllaYamlClusterAttrBuilder(ScyllaYamlAttrBuilderBase):
-    """
-    Builds scylla yaml attributes that stays persistent across the cluster
-    """
+    """Builds scylla yaml attributes that stays persistent across the cluster"""
 
     cluster_name: str
     test_config: Any = Field(exclude=True)
     msldap_server_info: dict = Field(exclude=True, default=None)
+    # How the runner reaches the DB nodes (the cluster's own setting), defaults to the run's `ip_ssh_connections`
+    ip_ssh_connections: Optional[str] = Field(exclude=True, default=None)
 
     @computed_field
     @property
@@ -91,9 +91,7 @@ class ScyllaYamlClusterAttrBuilder(ScyllaYamlAttrBuilderBase):
     @computed_field
     @property
     def endpoint_snitch(self) -> Optional[str]:
-        """
-        Comes from get_endpoint_snitch
-        """
+        """Comes from get_endpoint_snitch"""
         if snitch := self.params.get("endpoint_snitch"):
             return snitch
         if self._multi_region:
@@ -183,7 +181,7 @@ class ScyllaYamlClusterAttrBuilder(ScyllaYamlAttrBuilderBase):
 
     @property
     def _open_ldap_server_address_port(self) -> str:
-        if self.test_config.IP_SSH_CONNECTIONS == "public":
+        if (self.ip_ssh_connections or self.test_config.IP_SSH_CONNECTIONS) == "public":
             # When connection goes public we run ssh tunnel on db-nodes side to access openldap server
             # that is why we pass address it in scylla config as '127.0.0.1:{LDAP_SSH_TUNNEL_LOCAL_PORT}'
             return "127.0.0.1:" + str(LDAP_SSH_TUNNEL_LOCAL_PORT)

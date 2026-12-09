@@ -3,17 +3,28 @@
 [← All configuration options](../configuration_options.md)
 
 Minicloud is an AWS-API-compatible environment rather than a cloud of its own: it runs with
-`cluster_backend: aws` and an endpoint override, and these options control the local minicloud
-service.
+the `aws`, `gce` or `azure` cluster backend and an endpoint override, and these options control
+the local minicloud service.
 
-**16 options.**
+**25 options.**
+
+
+<a id="minicloud_azure_scratch_resource_group"></a>
+
+## **minicloud_azure_scratch_resource_group** / SCT_MINICLOUD_AZURE_SCRATCH_RESOURCE_GROUP
+
+Azure resource group that minicloud uses for the temporary managed disk of an image export. SCT ensures it exists, with the real Azure credential, before the container starts and never deletes it; minicloud only creates and deletes disks inside it
+
+**default:** sct-minicloud-scratch
+
+**type:** str (appendable)
 
 
 <a id="minicloud_container_cpus"></a>
 
 ## **minicloud_container_cpus** / SCT_MINICLOUD_CONTAINER_CPUS
 
-Cap the minicloud container's CPU allowance, in docker --cpus form (e.g. '8' or '7.5'). Empty means no limit
+Cap the minicloud container's CPU allowance, in docker --cpus form (e.g. '8' or '7.5'). Empty means no limit. `auto` sizing then counts only this many host threads, rounded down
 
 **default:** N/A
 
@@ -75,6 +86,17 @@ GCS bucket for minicloud GCE image staging. Empty means derive <project>-miniclo
 **type:** str (appendable)
 
 
+<a id="minicloud_io_properties_margin"></a>
+
+## **minicloud_io_properties_margin** / SCT_MINICLOUD_IO_PROPERTIES_MARGIN
+
+Share of the host disk figure in configurations/minicloud/scylla.d/io_properties.yaml held back for the loader, the monitor and the host itself before the rest is divided between the db guests of the run (a fraction, 0.05 = 5%)
+
+**default:** 0.05
+
+**type:** float
+
+
 <a id="minicloud_keep_alive"></a>
 
 ## **minicloud_keep_alive** / SCT_MINICLOUD_KEEP_ALIVE
@@ -101,9 +123,53 @@ Enable lightweight mode for minicloud deployments
 
 ## **minicloud_lightweight_memory** / SCT_MINICLOUD_LIGHTWEIGHT_MEMORY
 
-Memory allocation for lightweight minicloud deployments
+Memory allocation for lightweight minicloud deployments, or `auto`: SCT derives it from the host when minicloud starts
 
 **default:** 4GiB
+
+**type:** str (appendable)
+
+
+<a id="minicloud_auto_memory_max"></a>
+
+## **minicloud_auto_memory_max** / SCT_MINICLOUD_AUTO_MEMORY_MAX
+
+Largest db guest memory that `auto` sizing picks, for example 16GiB on a big host. It steps down in 1GiB steps to the smallest size that gives each Scylla shard 1GiB
+
+**default:** 6GiB
+
+**type:** str (appendable)
+
+
+<a id="minicloud_auto_vcpus_max"></a>
+
+## **minicloud_auto_vcpus_max** / SCT_MINICLOUD_AUTO_VCPUS_MAX
+
+Largest db guest vCPU count that `auto` sizing picks, for example 4 on a big host. It steps down to 2 until the db guests, the monitor and the loader fit the host threads and the memory gives each Scylla shard 1GiB
+
+**default:** 2
+
+**type:** int
+
+
+<a id="minicloud_lightweight_memory_loader"></a>
+
+## **minicloud_lightweight_memory_loader** / SCT_MINICLOUD_LIGHTWEIGHT_MEMORY_LOADER
+
+RAM for loader guests in lightweight mode (minicloud matches their NodeType tag), for example 2GiB. Empty gives them [`minicloud_lightweight_memory`](#minicloud_lightweight_memory), the db size. Or `auto`: SCT gives the loader 2GiB to 4GiB from the memory the db guests leave
+
+**default:** 2GiB
+
+**type:** str (appendable)
+
+
+<a id="minicloud_lightweight_memory_monitor"></a>
+
+## **minicloud_lightweight_memory_monitor** / SCT_MINICLOUD_LIGHTWEIGHT_MEMORY_MONITOR
+
+RAM for monitor guests in lightweight mode (minicloud matches their NodeType tag), for example 2GiB. Empty gives them [`minicloud_lightweight_memory`](#minicloud_lightweight_memory), the db size. Ignored with [`use_mgmt`](scylla-manager.md#use_mgmt) on: Scylla Manager local Scylla needs the db size
+
+**default:** 2GiB
 
 **type:** str (appendable)
 
@@ -112,7 +178,29 @@ Memory allocation for lightweight minicloud deployments
 
 ## **minicloud_lightweight_vcpus** / SCT_MINICLOUD_LIGHTWEIGHT_VCPUS
 
-vCPUs per guest in lightweight mode. Scylla runs one shard per vCPU, so this multiplies with [`minicloud_lightweight_memory`](#minicloud_lightweight_memory) across every guest in the test — raise it only on a host with cores to spare
+vCPUs per db guest in lightweight mode. Scylla runs one shard per vCPU, so this multiplies with [`minicloud_lightweight_memory`](#minicloud_lightweight_memory) across every db guest in the test; raise it only on a host with cores to spare. Or `auto`: SCT derives it from the host when minicloud starts
+
+**default:** 1
+
+**type:** int | 'auto' → int | str
+
+
+<a id="minicloud_lightweight_vcpus_loader"></a>
+
+## **minicloud_lightweight_vcpus_loader** / SCT_MINICLOUD_LIGHTWEIGHT_VCPUS_LOADER
+
+vCPUs for loader guests in lightweight mode (minicloud matches their NodeType tag). Empty gives them [`minicloud_lightweight_vcpus`](#minicloud_lightweight_vcpus), the db count. Or `auto`: SCT derives it from the host when minicloud starts, at most 1 vCPU per GiB of loader memory: two cassandra-stress JVMs ran out of a 2GiB loader at 3-4 vCPUs
+
+**default:** 1
+
+**type:** int | 'auto' → int | str
+
+
+<a id="minicloud_lightweight_vcpus_monitor"></a>
+
+## **minicloud_lightweight_vcpus_monitor** / SCT_MINICLOUD_LIGHTWEIGHT_VCPUS_MONITOR
+
+vCPUs for monitor guests in lightweight mode (minicloud matches their NodeType tag). Empty gives them [`minicloud_lightweight_vcpus`](#minicloud_lightweight_vcpus), the db count. Ignored with [`use_mgmt`](scylla-manager.md#use_mgmt) on
 
 **default:** 1
 
@@ -145,11 +233,22 @@ Narrow the AWS regions minicloud prepares (default: every SCT-supported region; 
 
 ## **minicloud_s3_passthrough_buckets** / SCT_MINICLOUD_S3_PASSTHROUGH_BUCKETS
 
-S3 buckets minicloud proxies to real AWS (keystore, job artifacts, downloads). Backend-independent: GCE runs reach S3 for the same content
+S3 buckets minicloud proxies to real AWS (keystore, job artifacts, downloads, test sstables). Backend-independent: GCE runs reach S3 for the same content
 
-**default:** scylla-qa-keystore,cloudius-jenkins-test,downloads.scylladb.com
+**default:** scylla-qa-keystore,cloudius-jenkins-test,downloads.scylladb.com,scylla-qa-team
 
 **type:** str | list[str] → list[str] (appendable)
+
+
+<a id="minicloud_scylla_overcommitted_cpu"></a>
+
+## **minicloud_scylla_overcommitted_cpu** / SCT_MINICLOUD_SCYLLA_OVERCOMMITTED_CPU
+
+Start scylla-server on db guests with --idle-poll-time-us 0 --poll-aio 0, so the reactors give the host CPU back instead of polling while they wait. Unlike --overprovisioned, it does not change thread affinity or memory settings. Turn off to keep production polling. If [`append_scylla_args`](scylla-installation-and-configuration.md#append_scylla_args) already sets --idle-poll-time-us, --poll-aio or --overprovisioned, SCT keeps those
+
+**default:** True
+
+**type:** bool
 
 
 <a id="minicloud_scylla_reserve_memory"></a>

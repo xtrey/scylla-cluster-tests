@@ -20,11 +20,15 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
-from sdcm.sct_config import config as sct_config
 from sdcm.keystore import KeyStore
 from sdcm.provision.aws.capacity_errors import RegionAMINotFoundError
+from sdcm.sct_config import config as sct_config
 from sdcm.test_config import TestConfig
+from sdcm.utils.azure_utils import AzureService
 from sdcm.utils.common import get_latest_scylla_release
+from sdcm.utils.metaclasses import Singleton
+from sdcm.utils.minicloud.endpoint import MinicloudActivationError
+from sdcm.utils.vm_arch import VmArch
 
 LOGGER = logging.getLogger(__name__)
 
@@ -121,6 +125,19 @@ def test_08_baremetal(monkeypatch):
     assert conf.db_nodes_private_ip == ["1.2.3.4", "1.2.3.5"]
 
 
+def test_08_baremetal_rejects_manager(monkeypatch):
+    monkeypatch.setenv("SCT_CLUSTER_BACKEND", "baremetal")
+    monkeypatch.setenv("SCT_DB_NODES_PRIVATE_IP", '["1.2.3.4", "1.2.3.5"]')
+    monkeypatch.setenv("SCT_DB_NODES_PUBLIC_IP", '["1.2.3.4", "1.2.3.5"]')
+    monkeypatch.setenv("SCT_USE_PREINSTALLED_SCYLLA", "true")
+    monkeypatch.setenv("SCT_S3_BAREMETAL_CONFIG", "some_config")
+    monkeypatch.setenv("SCT_USE_MGMT", "true")
+    conf = sct_config.SCTConfiguration()
+
+    with pytest.raises(ValueError, match="use_mgmt isn't supported on the baremetal backend"):
+        conf.verify_configuration()
+
+
 def test_08_baremetal_requires_version_source(monkeypatch):
     monkeypatch.delenv("SCT_SCYLLA_VERSION")
     monkeypatch.setenv("SCT_CLUSTER_BACKEND", "baremetal")
@@ -191,7 +208,6 @@ def test_12_scylla_version_repo_ubuntu(monkeypatch):
     monkeypatch.setenv("SCT_CLUSTER_BACKEND", "gce")
     _set_gce_instance_types(monkeypatch)
     monkeypatch.setenv("SCT_SCYLLA_LINUX_DISTRO", "ubuntu-xenial")
-    monkeypatch.setenv("SCT_SCYLLA_LINUX_DISTRO_LOADER", "ubuntu-xenial")
     monkeypatch.setenv("SCT_SCYLLA_VERSION", "3.0.3")
     monkeypatch.setenv(
         "SCT_GCE_IMAGE_DB",
@@ -208,31 +224,9 @@ def test_12_scylla_version_repo_ubuntu(monkeypatch):
     assert conf.scylla_repo == expected_repo
 
 
-def test_12_scylla_version_repo_ubuntu_loader_centos(monkeypatch):
-    monkeypatch.setenv("SCT_CLUSTER_BACKEND", "gce")
-    _set_gce_instance_types(monkeypatch)
-    monkeypatch.setenv("SCT_SCYLLA_LINUX_DISTRO", "ubuntu-xenial")
-    monkeypatch.setenv("SCT_SCYLLA_LINUX_DISTRO_LOADER", "centos")
-    monkeypatch.setenv("SCT_SCYLLA_VERSION", "3.0.3")
-    monkeypatch.setenv(
-        "SCT_GCE_IMAGE_DB",
-        "https://www.googleapis.com/compute/v1/projects/centos-cloud/global/images/family/centos-stream-9",
-    )
-    expected_repo = "https://s3.amazonaws.com/downloads.scylladb.com/deb/ubuntu/scylla-3.0-xenial.list"
-    with (
-        unittest.mock.patch.object(sct_config, "get_branch_version", return_value="4.7.dev", clear=True),
-        unittest.mock.patch.object(sct_config, "find_scylla_repo", return_value=expected_repo, clear=True),
-    ):
-        conf = sct_config.SCTConfiguration()
-        conf.verify_configuration()
-    assert "scylla_repo" in conf.dump_config()
-    assert conf.scylla_repo == expected_repo
-
-
-def test_12_k8s_scylla_version_ubuntu_loader_centos(monkeypatch):
+def test_12_k8s_scylla_version_no_repo(monkeypatch):
     monkeypatch.setenv("SCT_CLUSTER_BACKEND", "k8s-local-kind")
     monkeypatch.setenv("SCT_SCYLLA_LINUX_DISTRO", "ubuntu-xenial")
-    monkeypatch.setenv("SCT_SCYLLA_LINUX_DISTRO_LOADER", "centos")
     conf = sct_config.SCTConfiguration()
     conf.verify_configuration()
     assert "scylla_repo" in conf.dump_config()
@@ -467,6 +461,25 @@ def test_15b_image_id_by_scylla_version(monkeypatch):
         conf._get_target_upgrade_version()
 
     assert conf.gce_image_db == resolved_image_link
+
+
+def test_15b_arm_image_id_by_scylla_version_branched_gce(monkeypatch):
+    monkeypatch.setenv("SCT_CLUSTER_BACKEND", "gce")
+    _set_gce_instance_types(monkeypatch)
+    monkeypatch.setenv("SCT_GCE_INSTANCE_TYPE_DB", "c4a-highmem-4-lssd")
+    monkeypatch.setenv("SCT_SCYLLA_VERSION", "master:latest")
+    monkeypatch.setenv("SCT_USER_PREFIX", "testing")
+    monkeypatch.setenv("SCT_GCE_IMAGE_DB", "")
+    monkeypatch.setenv("SCT_USE_PREINSTALLED_SCYLLA", "true")
+
+    image = namedtuple("Image", "name self_link")(name="scylla-arm", self_link="link-to-scylla-arm")
+    with unittest.mock.patch.object(
+        sct_config, "get_branched_gce_images", return_value=[image], clear=True
+    ) as get_images:
+        conf = sct_config.SCTConfiguration()
+
+    get_images.assert_called_once_with(scylla_version="master:latest", arch=VmArch.ARM)
+    assert conf.gce_image_db == "link-to-scylla-arm"
 
 
 def test_15c_image_id_by_scylla_version_branched_not_found_raises_value_error(monkeypatch):
@@ -1189,6 +1202,109 @@ def test_resolved_placement_with_amis_applies_directly_and_skips_re_resolution(m
     assert conf["ami_id_db_scylla"] == "ami-persisted-west"
 
 
+def test_resolved_placement_amis_skip_scylla_version_lookup(monkeypatch, placement_logdir):  # noqa: ARG001
+    """A full dev tag was already resolved to AMIs by the provisioning step; the handoff must not
+    push the version into the repo-file lookup, which knows only released version prefixes.
+    """
+    test_id = "66666666-6666-6666-6666-666666666666"
+    _set_aws_overlay_env(monkeypatch, test_id, original_region="us-east-1")
+    monkeypatch.delenv("SCT_AMI_ID_DB_SCYLLA", raising=False)
+    monkeypatch.setenv("SCT_SCYLLA_VERSION", "2026.4.0~dev-0.20260925.b85f3c44eae5")
+    TestConfig.write_resolved_placement(
+        test_id,
+        region_name="us-west-2",
+        availability_zone="a",
+        amis={"ami_id_db_scylla": "ami-handoff-west"},
+    )
+
+    with (
+        patch("sdcm.sct_config.config.find_scylla_repo", side_effect=ValueError("repo wasn't found")) as mock_repo,
+        patch("sdcm.sct_config.config.get_scylla_ami_versions", side_effect=AssertionError("must not hit AWS")),
+    ):
+        conf = sct_config.SCTConfiguration()
+
+    mock_repo.assert_not_called()
+    assert conf["ami_id_db_scylla"] == "ami-handoff-west"
+    assert not conf["scylla_repo"]
+
+
+def test_scylla_version_with_explicit_ami_still_uses_repo_lookup(monkeypatch, placement_logdir):  # noqa: ARG001
+    """Without a handoff, an explicit AMI is a base OS image and scylla_version picks the repo."""
+    test_id = "77777777-7777-7777-7777-777777777777"
+    _set_aws_overlay_env(monkeypatch, test_id, original_region="us-east-1")
+    monkeypatch.setenv("SCT_SCYLLA_VERSION", "2026.1")
+
+    with patch("sdcm.sct_config.config.find_scylla_repo", return_value="https://repo/scylla-2026.1.repo") as mock_repo:
+        conf = sct_config.SCTConfiguration()
+
+    mock_repo.assert_called_once()
+    assert conf["ami_id_db_scylla"] == "ami-dummy"
+    assert conf["scylla_repo"] == "https://repo/scylla-2026.1.repo"
+
+
+def test_resolved_placement_base_os_ami_still_uses_repo_lookup(monkeypatch, placement_logdir):  # noqa: ARG001
+    """A user-set base-OS AMI also travels through the handoff, but scylla_repo does not, so it has
+    to be resolved from scylla_version again when Scylla is not preinstalled.
+    """
+    test_id = "99999999-9999-9999-9999-999999999999"
+    _set_aws_overlay_env(monkeypatch, test_id, original_region="us-east-1")
+    monkeypatch.setenv("SCT_USE_PREINSTALLED_SCYLLA", "false")
+    monkeypatch.setenv("SCT_SCYLLA_VERSION", "2026.1")
+    TestConfig.write_resolved_placement(
+        test_id,
+        region_name="us-west-2",
+        availability_zone="a",
+        amis={"ami_id_db_scylla": "ami-base-os-west"},
+    )
+
+    with patch("sdcm.sct_config.config.find_scylla_repo", return_value="https://repo/scylla-2026.1.repo") as mock_repo:
+        conf = sct_config.SCTConfiguration()
+
+    mock_repo.assert_called_once()
+    assert conf["ami_id_db_scylla"] == "ami-base-os-west"
+    assert conf["scylla_repo"] == "https://repo/scylla-2026.1.repo"
+
+
+def test_resolved_placement_amis_skip_oracle_version_lookup(monkeypatch, placement_logdir):  # noqa: ARG001
+    """Same for oracle_scylla_version: a handoff-restored ami_id_db_oracle is not a conflict."""
+    test_id = "88888888-8888-8888-8888-888888888888"
+    _set_aws_overlay_env(monkeypatch, test_id, original_region="us-east-1")
+    monkeypatch.setenv("SCT_DB_TYPE", "mixed_scylla")
+    monkeypatch.setenv("SCT_ORACLE_SCYLLA_VERSION", "2026.1")
+    TestConfig.write_resolved_placement(
+        test_id,
+        region_name="us-west-2",
+        availability_zone="a",
+        amis={"ami_id_db_scylla": "ami-handoff-west", "ami_id_db_oracle": "ami-oracle-west"},
+    )
+
+    with patch.dict(
+        "sdcm.sct_config.config._ORACLE_IMAGE_RESOLVERS",
+        {"aws": MagicMock(side_effect=AssertionError("must not resolve"))},
+    ):
+        conf = sct_config.SCTConfiguration()
+
+    assert conf["ami_id_db_oracle"] == "ami-oracle-west"
+
+
+def test_resolved_placement_amis_skip_vector_store_version_lookup(monkeypatch, placement_logdir):  # noqa: ARG001
+    """Same for vector_store_version: a handoff-restored ami_id_vector_store is not a conflict."""
+    test_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    _set_aws_overlay_env(monkeypatch, test_id, original_region="us-east-1")
+    monkeypatch.setenv("SCT_VECTOR_STORE_VERSION", "1.0")
+    TestConfig.write_resolved_placement(
+        test_id,
+        region_name="us-west-2",
+        availability_zone="a",
+        amis={"ami_id_db_scylla": "ami-handoff-west", "ami_id_vector_store": "ami-vs-west"},
+    )
+
+    with patch("sdcm.sct_config.config.get_vector_store_ami_versions", side_effect=AssertionError("must not hit AWS")):
+        conf = sct_config.SCTConfiguration()
+
+    assert conf["ami_id_vector_store"] == "ami-vs-west"
+
+
 def _set_gce_overlay_env(monkeypatch, test_id, original_datacenter):
     """Env for a GCE run whose placement handoff should be picked up at config load."""
     monkeypatch.setenv("SCT_CLUSTER_BACKEND", "gce")
@@ -1422,6 +1538,36 @@ def test_keystore_env_is_exported_before_init_resolves_xcloud_version(monkeypatc
     assert seen == ["s3"], f"KeyStore built during __init__ saw {seen}, config file asked for s3"
 
 
+def test_xcloud_exact_scylla_version_skips_repo_lookup(monkeypatch):
+    """Scylla Cloud deploys an exact version by its name, so SCT must not look for a public repo list."""
+    rc_version = "2027.1.0~rc0-0.20270105.0123456789ab"
+    monkeypatch.setenv("SCT_CLUSTER_BACKEND", "xcloud")
+    monkeypatch.setenv("SCT_XCLOUD_PROVIDER", "aws")
+    monkeypatch.setenv("SCT_SCYLLA_VERSION", rc_version)
+
+    with patch("sdcm.sct_config.config.find_scylla_repo", side_effect=ValueError("repo wasn't found")):
+        assert sct_config.SCTConfiguration()["scylla_version"] == rc_version
+
+
+@pytest.mark.parametrize(
+    "version, supported_versions, expected",
+    [
+        pytest.param("2026.4.0-rc1", ["2026.2.5", "2026.3.6"], True, id="next-release-rc"),
+        pytest.param("2026.4.0~rc2", ["2026.2.5", "2026.3.6"], True, id="tilde-separator"),
+        pytest.param("2026.4.0~rc0-0.20261101.0123456789ab", ["2026.2.5", "2026.3.6"], True, id="full-build"),
+        pytest.param("2027.1.0-rc1", ["2026.2.5", "2026.3.6"], True, id="year-rollover"),
+        pytest.param("2026.3.0-rc1", ["2026.2.5", "2026.3.6"], False, id="rc-older-than-latest"),
+        pytest.param("2026.4.0", ["2026.2.5", "2026.3.6"], False, id="unlisted-release"),
+        pytest.param("2026.4.0-dev", ["2026.2.5", "2026.3.6"], False, id="dev-build"),
+        pytest.param("release:latest", ["2026.2.5", "2026.3.6"], False, id="unparsable"),
+        pytest.param("2026.4.0-rc1", [], False, id="no-supported-versions"),
+    ],
+)
+def test_is_upcoming_xcloud_rc(version, supported_versions, expected):
+    """Scylla Cloud lists only released versions; RCs of the next release must pass validation too."""
+    assert sct_config.SCTConfiguration._is_upcoming_xcloud_rc(version, supported_versions) is expected
+
+
 GOSSIPING_SNITCH = "org.apache.cassandra.locator.GossipingPropertyFileSnitch"
 
 
@@ -1630,11 +1776,12 @@ def test_azure_oracle_image_resolver_joins_image_ids_per_region():
             "get_arch_from_azure_instance_type",
             return_value=sct_config.azure_utils.VmArch.X86,
         ),
-        patch.object(sct_config.azure_utils, "get_released_scylla_images", return_value=[azure_image]),
+        patch.object(sct_config.azure_utils, "get_released_scylla_images", return_value=[azure_image]) as released,
     ):
         result = sct_config._resolve_oracle_images_azure(conf, "2026.1")
 
     assert result == f"{azure_image.id} {azure_image.id}"
+    assert all(call.kwargs["azure_service"] is AzureService.real_cloud() for call in released.call_args_list)
 
 
 @pytest.mark.parametrize(
@@ -1645,8 +1792,9 @@ def test_azure_oracle_image_resolver_joins_image_ids_per_region():
     ],
 )
 def test_mixed_scylla_run_reserves_user_prefix_room_for_oracle_suffix(monkeypatch, db_type, expected_len):
-    """the oracle node prefix is user_prefix + '-oracle', so mixed runs must cap
-    user_prefix 7 chars shorter to keep node names inside the platform limits"""
+    """The oracle node prefix is user_prefix + '-oracle', so mixed runs must cap
+    user_prefix 7 chars shorter to keep node names inside the platform limits
+    """
     user_prefix = "longevity-5gb-1h-ToggleAuditRulesNemesisSyslog"
     env = {
         "SCT_CLUSTER_BACKEND": "azure",
@@ -2025,4 +2173,86 @@ def test_vector_store_scylla_username_on_xcloud_raises(monkeypatch):
         monkeypatch.setenv(key, value)
 
     with pytest.raises(ValueError, match="not supported with cluster_backend=xcloud"):
+        sct_config.SCTConfiguration()
+
+
+@pytest.mark.parametrize(
+    "test_case",
+    [
+        pytest.param("test-cases/artifacts/azure-image.yaml", id="artifacts"),
+        pytest.param("test-cases/minicloud-provision-test.yaml", id="provision"),
+    ],
+)
+def test_azure_minicloud_config_resolves_without_azure_calls(monkeypatch, test_case):
+    """A pinned marketplace URN plus the minicloud azure overlay must resolve the config and the
+    scylla version before the endpoint is activated, so no ARM client may be built on the way
+    """
+    config_files = [test_case, "configurations/minicloud.yaml", "configurations/minicloud/azure.yaml"]
+    env = {
+        "SCT_CLUSTER_BACKEND": "azure",
+        "SCT_MINICLOUD_ENDPOINT_URL": "http://localhost:5000",
+        "SCT_AZURE_IMAGE_DB": "scylladb1631195365807:scylladb-enterprise-vm:scylla-enterprise-vm:2026.2.5",
+        "SCT_AZURE_REGION_NAME": "eastus",
+        "SCT_CONFIG_FILES": str(config_files).replace("'", '"'),
+    }
+
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("SCT_SCYLLA_VERSION")
+    monkeypatch.delenv("AZURE_ENDPOINT_URL", raising=False)
+    Singleton._instances.pop(AzureService, None)
+    try:
+        conf = sct_config.SCTConfiguration()
+        conf.verify_configuration()
+        conf.verify_configuration_urls_validity()
+        scylla_version, _ = conf.get_version_based_on_conf()
+        conf.update_config_based_on_version()
+        azure_service_built = AzureService in Singleton._instances
+    finally:
+        Singleton._instances.pop(AzureService, None)
+
+    assert conf.get("azure_instance_type_db") == "Standard_L8s_v3"
+    assert not conf.get("intra_node_comm_public")
+    assert scylla_version == "2026.2.5"
+    assert not azure_service_built
+
+
+GALLERY_ID = "/CommunityGalleries/scylladb-7e8d8a04-23db-487d-87ec-0e175c0615bb/Images/scylla-2026.1/Versions/2026.1.15"
+
+
+def test_azure_minicloud_resolves_a_released_version_on_real_azure(monkeypatch):
+    """Released images exist only on real Azure, so the lookup must not use the minicloud-guarded client"""
+    config_files = [
+        "test-cases/artifacts/azure-image.yaml",
+        "configurations/minicloud.yaml",
+        "configurations/minicloud/azure.yaml",
+    ]
+    monkeypatch.setenv("SCT_CLUSTER_BACKEND", "azure")
+    monkeypatch.setenv("SCT_MINICLOUD_ENDPOINT_URL", "http://localhost:5000")
+    monkeypatch.setenv("SCT_SCYLLA_VERSION", "2026.1")
+    monkeypatch.setenv("SCT_AZURE_REGION_NAME", "eastus")
+    monkeypatch.setenv("SCT_CONFIG_FILES", str(config_files).replace("'", '"'))
+    monkeypatch.delenv("SCT_AZURE_IMAGE_DB", raising=False)
+    monkeypatch.delenv("AZURE_ENDPOINT_URL", raising=False)
+    image = MagicMock(id=None, unique_id=GALLERY_ID)
+    with patch.object(sct_config.azure_utils, "get_released_scylla_images", return_value=[image]) as released:
+        conf = sct_config.SCTConfiguration()
+
+    assert conf.get("azure_image_db") == GALLERY_ID
+    assert released.call_args.kwargs["azure_service"] is AzureService.real_cloud()
+
+
+def test_azure_minicloud_yaml_only_activation_is_refused(monkeypatch, tmp_path):
+    """The AzureService guard reads only the env, so minicloud turned on by a yaml alone must fail
+    before the config can build a real Azure client
+    """
+    activation_yaml = tmp_path / "minicloud-endpoint.yaml"
+    activation_yaml.write_text("minicloud_endpoint_url: http://localhost:5000\n")
+    config_files = ["test-cases/artifacts/azure-image.yaml", str(activation_yaml)]
+    monkeypatch.setenv("SCT_CLUSTER_BACKEND", "azure")
+    monkeypatch.setenv("SCT_CONFIG_FILES", str(config_files).replace("'", '"'))
+    monkeypatch.delenv("SCT_MINICLOUD_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("AZURE_ENDPOINT_URL", raising=False)
+
+    with pytest.raises(MinicloudActivationError, match="SCT_MINICLOUD_ENDPOINT_URL"):
         sct_config.SCTConfiguration()

@@ -12,7 +12,7 @@ test_metadata:
   features:
     - twcs
     - tombstone-gc
-  team_ownership: storage-qa
+  team_ownership: scylladb/storage-qa
 
 # LONGEVITY TEST: TWCS 48H WITH ZSTD DICTIONARY COMPRESSION
 #
@@ -63,7 +63,6 @@ sizing_db:
 nemesis_class_name: 'SisyphusMonkey'
 # exclude nemeses that change TWCS parameters
 nemesis_selector: 'not ModifyTableCompactionMonkey and not ModifyTableTwcsWindowSizeMonkey'
-nemesis_seed: 25
 nemesis_interval: 15
 nemesis_during_prepare: false
 space_node_threshold: 64424

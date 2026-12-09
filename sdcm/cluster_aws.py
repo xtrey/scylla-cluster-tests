@@ -15,6 +15,7 @@ import json
 import logging
 import random
 import re
+import shlex
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -28,36 +29,42 @@ import tenacity
 from mypy_boto3_ec2 import EC2Client
 from mypy_boto3_ec2.service_resource import EC2ServiceResource
 
-from sdcm import ec2_client, cluster, wait
+from sdcm import cluster, ec2_client, sct_abs_path, wait
 from sdcm.cluster_cassandra import BaseCassandraCluster, CassandraNodeMixin
 from sdcm.ec2_client import CreateSpotInstancesError
+from sdcm.kernel_panic_checker import AWSKernelPanicChecker
+from sdcm.nemesis.utils.node_allocator import mark_new_nodes_as_running_nemesis
 from sdcm.provision.aws.utils import configure_set_preserve_hostname_script
 from sdcm.provision.common.spot_outcome import record_spot_provision_outcome
 from sdcm.provision.common.utils import configure_hosts_set_hostname_script
+from sdcm.provision.helpers.cloud_init import wait_cloud_init_completes
 from sdcm.provision.network_configuration import (
     NetworkInterface,
     is_ip_ssh_connections_ipv6,
     network_interfaces_count,
     ssh_connection_ip_type,
 )
-from sdcm.provision.scylla_yaml import SeedProvider
-from sdcm.provision.helpers.cloud_init import wait_cloud_init_completes
 from sdcm.provision.provisioner import ProvisionError
-from sdcm.sct_provision.aws.cluster import PlacementGroup
-
-from sdcm.remote import shell_script_cmd, NETWORK_EXCEPTIONS
+from sdcm.provision.scylla_yaml import SeedProvider
+from sdcm.remote import NETWORK_EXCEPTIONS, shell_script_cmd
 from sdcm.sct_events import Severity
 from sdcm.sct_events.database import DatabaseLogEvent
 from sdcm.sct_events.filters import DbEventsFilter
-from sdcm.sct_events.system import SpotTerminationEvent, TestFrameworkEvent
-from sdcm.utils.aws_utils import tags_as_ec2_tags, ec2_instance_wait_public_ip
+from sdcm.sct_events.system import TestFrameworkEvent
+from sdcm.sct_provision.aws.cluster import PlacementGroup
+from sdcm.utils.aws_ssm_runner import SSMCommandRunner
+from sdcm.utils.aws_utils import ec2_instance_wait_public_ip, tags_as_ec2_tags
 from sdcm.utils.common import MINICLOUD_PENDING_INSTANCES_TIMEOUT, PENDING_INSTANCES_TIMEOUT, list_instances_aws
-from sdcm.utils.minicloud.endpoint import is_minicloud_active
-from sdcm.kernel_panic_checker import AWSKernelPanicChecker
 from sdcm.utils.decorators import retrying
-from sdcm.nemesis.utils.node_allocator import mark_new_nodes_as_running_nemesis
+from sdcm.utils.minicloud.endpoint import is_minicloud_active
 from sdcm.utils.net import to_inet_ntop_format
-from sdcm.utils.vector_store_utils import VectorStoreClusterMixin, VectorStoreNodeMixin
+from sdcm.utils.parallel_object import ParallelObject
+from sdcm.utils.vector_store_utils import (
+    VectorStoreClusterMixin,
+    VectorStoreNodeMixin,
+    is_vector_store_source_build,
+    resolve_vector_store_source,
+)
 from sdcm.wait import exponential_retry
 
 LOGGER = logging.getLogger(__name__)
@@ -70,6 +77,7 @@ SPOT_FLEET_LIMIT = 500
 SPOT_TERMINATION_CHECK_OVERHEAD = 15
 EBS_VOLUME = "attached"
 INSTANCE_STORE = "instance_store"
+VECTOR_STORE_INSTALL_SCRIPT = "data_dir/install_vector_store_from_source.sh"
 
 SPOT_TERMINATION_CHECK_DELAY = 0
 
@@ -77,6 +85,9 @@ SPOT_TERMINATION_CHECK_DELAY = 0
 TRANSIENT_EIP_RELEASE_ERRORS = ("InvalidNetworkInterfaceID.NotFound", "InvalidIPAddress.InUse")
 EIP_RELEASE_RETRIES = 8
 EIP_RELEASE_BACKOFF_THRESHOLD = 10
+
+MAX_NODE_INIT_WORKERS = 20
+NODE_INIT_TIMEOUT = 40 * 60
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -91,9 +102,7 @@ class TransientEipReleaseError(Exception):
 
 
 class AWSCluster(cluster.BaseCluster):
-    """
-    Cluster of Node objects, started on Amazon EC2.
-    """
+    """Cluster of Node objects, started on Amazon EC2."""
 
     def __init__(  # noqa: PLR0913
         self,
@@ -555,9 +564,7 @@ class AWSCluster(cluster.BaseCluster):
 
     @staticmethod
     def update_bootstrap(ec2_user_data, enable_auto_bootstrap):
-        """
-        Update --bootstrap argument inside ec2_user_data string.
-        """
+        """Update --bootstrap argument inside ec2_user_data string."""
         if isinstance(ec2_user_data, dict):
             ec2_user_data["scylla_yaml"]["auto_bootstrap"] = enable_auto_bootstrap
             return ec2_user_data
@@ -653,15 +660,21 @@ class AWSCluster(cluster.BaseCluster):
                     ami_id=image_id,
                 )
             )
+        # node_index and rack follow the instance order, whichever node finishes its init first.
+        node_specs = []
         for node_index, instance in enumerate(instances):
             self._node_index += 1
             # in case rack is not specified, spread nodes to different racks
             node_rack = node_index % self.racks_count if rack is None else rack
+            node_specs.append((instance, self._node_index, node_rack))
+
+        def _create_and_init_node(node_spec):
+            instance, node_index, node_rack = node_spec
             node = self._create_node(
                 instance,
                 self._ec2_ami_username,
                 self.node_prefix,
-                self._node_index,
+                node_index,
                 self.logdir,
                 dc_idx=dc_idx,
                 rack=node_rack,
@@ -670,11 +683,35 @@ class AWSCluster(cluster.BaseCluster):
             node.enable_auto_bootstrap = enable_auto_bootstrap
             if ssh_connection_ip_type(self.params) == "ipv6" and not node.distro.is_ubuntu:
                 node.config_ipv6_as_persistent()
+            return node
 
-            self.nodes.append(node)
+        # _create_node runs node.init(), which waits on EC2, SSH and cloud-init. The nodes that
+        # initialized go into self.nodes, in instance order, so teardown terminates them.
+        results = ParallelObject(
+            objects=node_specs,
+            timeout=NODE_INIT_TIMEOUT,
+            num_workers=min(len(node_specs), MAX_NODE_INIT_WORKERS),
+        ).run(_create_and_init_node, ignore_exceptions=True)
+        new_nodes = [result.result for result in results if result.exc is None]
+        self.nodes.extend(new_nodes)
+
+        if failed := [result for result in results if result.exc is not None]:
+            self.log.error("Failed to initialize %s out of %s node(s)", len(failed), len(node_specs))
+            # These instances are not in self.nodes, so teardown would not terminate them. After a
+            # timeout some may still be initializing, and the queued ones never started.
+            for result in failed:
+                instance = result.obj[0]
+                try:
+                    instance.terminate()
+                except botocore.exceptions.ClientError as error:
+                    self.log.error("Failed to terminate instance %s: %s", instance.id, error)
+            raise failed[0].exc
+
         self.write_node_public_ip_file()
         self.write_node_private_ip_file()
-        return self.nodes[-count:]
+        # Not `self.nodes[-count:]`: another thread (a nemesis, the cluster growth) can add nodes at the same time,
+        # and the tail of the list would then hold its nodes.
+        return new_nodes
 
     def _create_node(
         self, instance, ami_username, node_prefix, node_index, base_logdir, dc_idx, rack, after_config=None
@@ -699,9 +736,7 @@ class AWSCluster(cluster.BaseCluster):
 
 
 class AWSNode(cluster.BaseNode):
-    """
-    Wraps EC2.Instance, so that we can also control the instance through SSH.
-    """
+    """Wraps EC2.Instance, so that we can also control the instance through SSH."""
 
     METADATA_BASE_URL = "http://169.254.169.254/latest/meta-data/"
     TOKEN_URL = "http://169.254.169.254/latest/api/token"
@@ -817,6 +852,13 @@ class AWSNode(cluster.BaseNode):
             logdir=self.logdir,
         )
 
+    @cached_property
+    def aws_ssm_runner(self) -> SSMCommandRunner:
+        """Run commands through the SSM agent, for log collection when SSH is down."""
+        return SSMCommandRunner(
+            region_name=self._ec2_service.meta.client.meta.region_name, instance_id=self._instance.id
+        )
+
     def wait_for_cloud_init(self):
         self.remoter.is_up(timeout=300)
         if self.remoter.sudo("bash -c 'command -v cloud-init'", ignore_status=True).ok:
@@ -824,9 +866,7 @@ class AWSNode(cluster.BaseNode):
 
     @property
     def short_hostname(self):
-        """
-        Don't need to get hostname from the system since we already know what it should be
-        """
+        """Don't need to get hostname from the system since we already know what it should be"""
         return self.name
 
     @cached_property
@@ -897,7 +937,7 @@ class AWSNode(cluster.BaseNode):
                     datetime.strptime(terminate_action["time"], "%Y-%m-%dT%H:%M:%SZ").timetuple()
                 )
                 next_check_delay = terminate_action["time-left"] = terminate_action_timestamp - time.time()
-                SpotTerminationEvent(node=self, message=terminate_action).publish()
+                self.report_spot_termination(terminate_action)
 
                 return max(next_check_delay - SPOT_TERMINATION_CHECK_OVERHEAD, 0)
 
@@ -1378,7 +1418,8 @@ class CassandraAWSCluster(BaseCassandraCluster, AWSCluster):
     @cluster.wait_for_init_wrap
     def wait_for_init(self, node_list=None, verbose=False, timeout=None, check_node_health=True):
         node_list = node_list if node_list else self.nodes
-        for node in node_list:
+
+        def _wait_for_node_db_up(node):
             wait.wait_for(
                 func=self.check_node_db_up,
                 step=10,
@@ -1387,6 +1428,10 @@ class CassandraAWSCluster(BaseCassandraCluster, AWSCluster):
                 throw_exc=True,
                 node=node,
             )
+
+        # run_func_parallel uses the default ThreadPoolExecutor size, so a cluster larger than that
+        # pool is waited on in batches.
+        self.run_func_parallel(func=_wait_for_node_db_up, node_list=node_list)
 
 
 class LoaderSetAWS(cluster.BaseLoaderSet, AWSCluster):
@@ -1510,6 +1555,21 @@ class VectorStoreAWSNode(VectorStoreNodeMixin, AWSNode):
     def init(self):
         super().init()
 
+    @property
+    def vector_store_user(self) -> str:
+        return self.parent_cluster.params.get("ami_vector_store_user")
+
+    @property
+    def vector_store_install_dir(self) -> str:
+        """Where vector-store lives on the node, and so where its .env goes.
+
+        The AMI's unit hardcodes /home/ubuntu/vector-store; a source build writes its own unit, for
+        the service user's home.
+        """
+        if is_vector_store_source_build(self.parent_cluster.params):
+            return f"/home/{self.vector_store_user}/vector-store"
+        return "/home/ubuntu/vector-store"
+
     def configure_vector_store_service(self):
         """Configure Vector Store service"""
         # Vector Store service can read configuration from .env files
@@ -1524,20 +1584,69 @@ class VectorStoreAWSNode(VectorStoreNodeMixin, AWSNode):
         if username := self.parent_cluster.params.get("vector_store_scylla_username"):
             env_content += f"\nVECTOR_STORE_SCYLLADB_USERNAME={username}"
         if password := self.parent_cluster.params.get("vector_store_scylla_password"):
-            password_file_path = "/home/ubuntu/vector-store/.scylla_password"
+            password_file_path = f"{self.vector_store_install_dir}/.scylla_password"
             self.remoter.run(
                 f"echo -n '{password}' | sudo tee {password_file_path} > /dev/null && "
-                f"sudo chown {self.parent_cluster.params.get('ami_vector_store_user')}: {password_file_path} && "
+                f"sudo chown {self.vector_store_user}: {password_file_path} && "
                 f"sudo chmod 600 {password_file_path}",
                 verbose=False,
             )
             env_content += f"\nVECTOR_STORE_SCYLLADB_PASSWORD_FILE={password_file_path}"
 
-        self.remoter.run(f"echo '{env_content}' | sudo tee /home/ubuntu/vector-store/.env > /dev/null", verbose=True)
-        self.remoter.run(
-            f"sudo chown {self.parent_cluster.params.get('ami_vector_store_user')}: /home/ubuntu/vector-store/.env",
-            verbose=True,
+        env_path = f"{self.vector_store_install_dir}/.env"
+        self.remoter.run(f"echo '{env_content}' | sudo tee {env_path} > /dev/null", verbose=True)
+        self.remoter.run(f"sudo chown {self.vector_store_user}: {env_path}", verbose=True)
+
+    def install_vector_store_from_source(self):
+        """Build and install vector-store from source on the node, with the installer SCT ships."""
+        repo, ref = resolve_vector_store_source(self.parent_cluster.params)
+        timeout = self.parent_cluster.params.get("vector_store_source_build_timeout")
+
+        self.log.info("Installing vector-store from source: repo=%s ref=%s", repo, ref)
+
+        remote_script = "/tmp/install_vector_store_from_source.sh"
+        self.remoter.send_files(sct_abs_path(VECTOR_STORE_INSTALL_SCRIPT), remote_script, verbose=True)
+        # NOTE: run it through 'bash' rather than chmod+x'ing it, so a '/tmp' mounted noexec
+        #       (hardened AMIs do that) does not turn into a confusing 'Permission denied'.
+        #       The repo and the ref come from test params, so quote them properly instead of
+        #       trusting them to hold no shell metacharacters.
+        install_cmd = (
+            f"sudo bash {remote_script} --repo {shlex.quote(repo)} --ref {shlex.quote(ref)} "
+            f"--user {shlex.quote(self.vector_store_user)} "
+            f"--install-dir {shlex.quote(self.vector_store_install_dir)} --verbose"
         )
+        self.remoter.run(install_cmd, verbose=True, timeout=timeout)
+
+        self.log.info("vector-store installed from source successfully")
+
+    def get_vector_store_source_build_info(self) -> tuple[str, str]:
+        """Return the '(sha, ref)' of the source build on this node, or ('', '') if there is none.
+
+        Reads the marker the installer leaves behind, see data_dir/install_vector_store_from_source.sh.
+        """
+        result = self.remoter.run(
+            f"cat {self.vector_store_install_dir}/.source-commit", ignore_status=True, verbose=False
+        )
+        if not result.ok:
+            return "", ""
+        sha, ref = (result.stdout.split() + ["", ""])[:2]
+        return sha, ref
+
+    def get_vector_store_build(self) -> tuple[int | None, str]:
+        """A source build's commit time and SHA, else the AMI's creation time and id."""
+        if is_vector_store_source_build(self.parent_cluster.params):
+            result = self.remoter.run(
+                f"cat {self.vector_store_install_dir}/.source-commit", ignore_status=True, verbose=False
+            )
+            fields = result.stdout.split() if result.ok else []
+            if len(fields) == 3 and fields[2].isdigit():
+                return int(fields[2]), fields[0]
+            # Not the base AMI's date: that is not the build under test.
+            LOGGER.warning("No commit time in the source-build marker on %s", self.name)
+            return None, ""
+        image = self._instance.image
+        created = datetime.fromisoformat(image.creation_date.replace("Z", "+00:00"))
+        return int(created.timestamp()), image.image_id
 
 
 class VectorStoreSetAWS(VectorStoreClusterMixin, AWSCluster):
@@ -1587,14 +1696,21 @@ class VectorStoreSetAWS(VectorStoreClusterMixin, AWSCluster):
             return
 
         self.log.info("Reconfiguring Vector Store nodes with Scylla cluster information")
-        for node in self.nodes:
+
+        def _reconfigure_node(node):
             try:
+                # Stopped first: a source build replaces the binary, which a running service holds.
                 node.remoter.run("sudo systemctl stop vector-store", ignore_status=True, verbose=True)
+                if is_vector_store_source_build(self.params):
+                    node.install_vector_store_from_source()
                 node.configure_vector_store_service()
                 node.remoter.run("sudo systemctl start vector-store", verbose=True)
             except Exception as e:
                 self.log.error("Failed to reconfigure Vector Store node %s: %s", node.name, e)
                 raise
+
+        # run_func_parallel re-raises the first failure once every node has finished.
+        self.run_func_parallel(func=_reconfigure_node)
 
     def _create_node(
         self, instance, ami_username, node_prefix, node_index, base_logdir, dc_idx, rack, after_config=None

@@ -18,25 +18,22 @@ __author__ = "Roy Dahan"
 import contextlib
 import logging
 import random
-import time
 import re
-
+import time
 from collections import OrderedDict
 from uuid import UUID
 
-from cassandra import InvalidRequest
-from cassandra.util import sortedset, SortedSet
-from cassandra import ConsistencyLevel
+from cassandra import ConsistencyLevel, InvalidRequest
 from cassandra.protocol import ProtocolException
+from cassandra.util import SortedSet, sortedset
 
 from sdcm.tester import ClusterTester
+from sdcm.utils.cdc.options import CDC_LOGTABLE_SUFFIX
 from sdcm.utils.database_query_utils import fetch_all_rows
 from sdcm.utils.decorators import retrying
-from sdcm.utils.cdc.options import CDC_LOGTABLE_SUFFIX
-from sdcm.utils.version_utils import ComparableScyllaVersion
 from sdcm.utils.features import is_tablets_feature_enabled
 from sdcm.utils.issues import SkipPerIssues
-
+from sdcm.utils.version_utils import ComparableScyllaVersion
 
 LOGGER = logging.getLogger(__name__)
 
@@ -54,10 +51,7 @@ class TruncateTablesError(Exception):
 
 
 class FillDatabaseData(ClusterTester):
-    """
-    Fill scylla with many types of records, tables and data types (taken from dtest) originally by Andrei.
-
-    """
+    """Fill scylla with many types of records, tables and data types (taken from dtest) originally by Andrei."""
 
     NON_FROZEN_SUPPORT_OS_MIN_VERSION = "4.1"  # open source version with non-frozen user_types support
     NON_FROZEN_SUPPORT_ENTERPRISE_MIN_VERSION = "2020.1"  # enterprise version with non-frozen user_types support
@@ -1265,7 +1259,7 @@ class FillDatabaseData(ClusterTester):
                 "SELECT v1, v2 FROM range_tombstones_test WHERE k = %d" % 2,
                 "SELECT v1, v2 FROM range_tombstones_test WHERE k = %d" % 3,
                 "SELECT v1, v2 FROM range_tombstones_test WHERE k = %d" % 4,
-                "#REMOTER_RUN nodetool flush",
+                f"#REMOTER_RUN nodetool flush {base_ks} range_tombstones_test",
                 "SELECT v1, v2 FROM range_tombstones_test WHERE k = %d" % 0,
                 "SELECT v1, v2 FROM range_tombstones_test WHERE k = %d" % 1,
                 "SELECT v1, v2 FROM range_tombstones_test WHERE k = %d" % 2,
@@ -1319,10 +1313,10 @@ class FillDatabaseData(ClusterTester):
                 for c2 in range(2)
             ],
             "queries": [
-                "#REMOTER_RUN nodetool flush",
+                f"#REMOTER_RUN nodetool flush {base_ks} range_tombstones_compaction_test",
                 "DELETE FROM range_tombstones_compaction_test WHERE k = 0 AND c1 = 1",
-                "#REMOTER_RUN nodetool flush",
-                "#REMOTER_RUN nodetool compact",
+                f"#REMOTER_RUN nodetool flush {base_ks} range_tombstones_compaction_test",
+                f"#REMOTER_RUN nodetool compact {base_ks} range_tombstones_compaction_test",
                 "SELECT v1 FROM range_tombstones_compaction_test WHERE k = 0",
             ],
             "results": [None, [], None, None, [["%i%i" % (c1, c2)] for c1 in range(4) for c2 in range(2) if c1 != 1]],
@@ -2907,9 +2901,9 @@ class FillDatabaseData(ClusterTester):
             "truncates": ["TRUNCATE collection_flush_test"],
             "inserts": [
                 "INSERT INTO collection_flush_test(k, s) VALUES (1, {1})",
-                "#REMOTER_RUN nodetool flush",
+                f"#REMOTER_RUN nodetool flush {base_ks} collection_flush_test",
                 "INSERT INTO collection_flush_test(k, s) VALUES (1, {2})",
-                "#REMOTER_RUN nodetool flush",
+                f"#REMOTER_RUN nodetool flush {base_ks} collection_flush_test",
             ],
             "queries": ["SELECT * FROM collection_flush_test"],
             "results": [[[1, set([2])]]],
@@ -3814,9 +3808,7 @@ class FillDatabaseData(ClusterTester):
             self.cql_insert_data_to_tables(session, session.default_fetch_size)
 
     def prepare_keyspaces_and_tables(self):
-        """
-        Prepare keyspaces and tables
-        """
+        """Prepare keyspaces and tables"""
         # Prepare connection and keyspace
         node = self.db_cluster.nodes[0]
 

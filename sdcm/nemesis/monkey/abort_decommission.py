@@ -10,8 +10,8 @@ from sdcm.sct_events import Severity
 from sdcm.sct_events.database import DatabaseLogEvent
 from sdcm.sct_events.filters import EventsSeverityChangerFilter
 from sdcm.utils.features import is_tablets_feature_enabled
-from sdcm.utils.tasks import wait_for_tasks
 from sdcm.utils.parallel_object import ParallelObject
+from sdcm.utils.tasks import wait_for_tasks
 from sdcm.wait import wait_for
 
 logger = logging.getLogger(__name__)
@@ -24,15 +24,25 @@ _RECOVERY_TIMEOUT_S = 300
 
 @target_data_nodes
 class AbortDecommissionMonkey(NemesisBaseClass):
+    """
+    Start a decommission of the target node and abort it once streaming starts.
+
+    - Abort worked: the node stays in the cluster; wait up to 5 minutes for it to return to UN.
+    - Decommission partially completed: remove the leftover node from group0 and add a replacement node.
+    - Decommission fully completed despite the abort: add a replacement node.
+    """
+
     disruptive = True
 
     def precheck(self, node) -> str | None:
+        """Require tablets, which abortable decommission depends on."""
         # Aborting decommission is only supported with tablets, https://github.com/scylladb/scylladb/pull/24129
         if not is_tablets_feature_enabled(node):
             return "Aborting decommission is only supported with tablets."
         return None
 
     def decommission_target_node(self):
+        """Run `nodetool decommission` on the target node, tolerating the abort failure."""
         try:
             with EventsSeverityChangerFilter(
                 new_severity=Severity.WARNING,
@@ -53,6 +63,7 @@ class AbortDecommissionMonkey(NemesisBaseClass):
                 raise
 
     def abort_decommission_task(self):
+        """Abort the running decommission task once SSTable streaming has started."""
         task_id = wait_for_tasks(
             self.runner.target_node,
             module="node_ops",
@@ -78,25 +89,7 @@ class AbortDecommissionMonkey(NemesisBaseClass):
         self.runner.target_node.run_nodetool(f"tasks wait {task_id}")
 
     def disrupt(self):
-        """
-        Start decommission on target node and abort it after streaming starts.
-
-        Outcome is determined by cluster.verify_decommission() which inspects
-        gossip and Raft group0:
-
-        - NodeStayInClusterAfterDecommission: abort worked, node is still in
-          the token ring (possibly in a transient UJ/DN state).  Wait up to
-          _RECOVERY_TIMEOUT_S seconds for the node to return to UN and exit
-          without adding a replacement.
-
-        - NodeCleanedAfterDecommissionAborted: decommission was partially
-          completed — the node was removed from the token ring but left a
-          group0 entry.  verify_decommission already terminated the node and
-          cleaned Raft group0.  Add a replacement node.
-
-        - Returns normally: full decommission succeeded despite the abort.
-          verify_decommission already terminated the node.  Add a replacement.
-        """
+        """Decommission the target node, abort it once streaming starts and restore the cluster to a healthy state."""
         if len([n for n in self.runner.cluster.data_nodes if n.rack == self.runner.target_node.rack]) == 1:
             raise UnsupportedNemesis(
                 f"Target node {self.runner.target_node.name} is the only one in rack {self.runner.target_node.rack}, cannot decommission it."

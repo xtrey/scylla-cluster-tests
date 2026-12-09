@@ -14,60 +14,63 @@
 
 from __future__ import annotations
 
-import os
-import re
 import abc
+import base64
+import contextlib
 import json
+import logging
 import math
+import os
+import random
+import re
 import shutil
 import tempfile
 import time
-import base64
-import random
-import logging
 import traceback
-import contextlib
-from pathlib import Path
 from copy import deepcopy
 from datetime import datetime
 from difflib import unified_diff
-from functools import cached_property, partialmethod, partial
+from functools import cached_property, partial, partialmethod
+from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from textwrap import dedent
 from threading import Lock, RLock
-from typing import Optional, Union, List, Dict, Any, ContextManager, Type, Tuple, Callable
+from typing import Any, Callable, ContextManager, Dict, List, Optional, Tuple, Type, Union
 
+import invoke
+import kubernetes as k8s
 import requests
 import yaml
-import kubernetes as k8s
-from kubernetes.client import exceptions as k8s_exceptions
-from kubernetes.client import V1ConfigMap
-from kubernetes.dynamic.resource import Resource, ResourceField, ResourceInstance, ResourceList, Subresource
-import invoke
 from invoke.exceptions import CommandTimedOut
+from kubernetes.client import V1ConfigMap
+from kubernetes.client import exceptions as k8s_exceptions
+from kubernetes.dynamic.resource import Resource, ResourceField, ResourceInstance, ResourceList, Subresource
 
-from sdcm import sct_abs_path, cluster
+import sdcm.utils.sstable.load_inventory as datasets
+from sdcm import cluster, sct_abs_path
 from sdcm.cluster import ClusterNodesNotReady
+from sdcm.cluster_k8s.operator_monitoring import ScyllaOperatorLogMonitoring
+from sdcm.coredump import CoredumpExportFileThread
+from sdcm.db_stats import PrometheusDBStats
+from sdcm.log import SDCMAdapter
+from sdcm.mgmt import AnyManagerCluster
 from sdcm.provision.network_configuration import NetworkInterface, ScyllaNetworkConfiguration
 from sdcm.provision.scylla_yaml.scylla_yaml import ScyllaYaml
-from sdcm.sct_config import init_and_verify_sct_config
-from sdcm.test_config import TestConfig
-from sdcm.db_stats import PrometheusDBStats
 from sdcm.remote import LOCALRUNNER, NETWORK_EXCEPTIONS
 from sdcm.remote.kubernetes_cmd_runner import (
     KubernetesCmdRunner,
     KubernetesPodRunner,
 )
-from sdcm.coredump import CoredumpExportFileThread
-from sdcm.log import SDCMAdapter
-from sdcm.mgmt import AnyManagerCluster
+from sdcm.sct_config import init_and_verify_sct_config
+from sdcm.sct_events.database import ScyllaYamlUpdateEvent
 from sdcm.sct_events.health import ClusterHealthValidatorEvent
 from sdcm.sct_events.system import TestFrameworkEvent
-from sdcm.sct_events.database import ScyllaYamlUpdateEvent
-import sdcm.utils.sstable.load_inventory as datasets
-from sdcm.utils.adaptive_timeouts import adaptive_timeout, Operations
+from sdcm.test_config import TestConfig
+from sdcm.utils.adaptive_timeouts import Operations, adaptive_timeout
 from sdcm.utils.ci_tools import get_test_name
 from sdcm.utils.common import download_from_github, shorten_cluster_name, walk_thru_data
+from sdcm.utils.decorators import log_run_info, retrying
+from sdcm.utils.decorators import timeout as timeout_wrapper
 from sdcm.utils.docker_utils import get_docker_hub_credentials
 from sdcm.utils.grafana_api import (
     convert_dashboard_payload_to_new_api,
@@ -75,6 +78,13 @@ from sdcm.utils.grafana_api import (
     dashboard_upsert_url,
 )
 from sdcm.utils.k8s import (
+    JSON_PATCH_TYPE,
+    KUBECTL_TIMEOUT,
+    ApiCallRateLimiter,
+    HelmValues,
+    KubernetesOps,
+    ScyllaPodsIPChangeTrackerThread,
+    TokenUpdateThread,
     add_pool_node_affinity,
     convert_cpu_units_to_k8s_value,
     convert_cpu_value_from_k8s_to_units,
@@ -83,32 +93,21 @@ from sdcm.utils.k8s import (
     get_helm_pool_affinity_values,
     get_pool_affinity_modifiers,
     get_preferred_pod_anti_affinity_values,
-    ApiCallRateLimiter,
-    JSON_PATCH_TYPE,
-    KubernetesOps,
-    KUBECTL_TIMEOUT,
-    HelmValues,
-    ScyllaPodsIPChangeTrackerThread,
-    TokenUpdateThread,
 )
-from sdcm.utils.decorators import log_run_info, retrying
-from sdcm.utils.decorators import timeout as timeout_wrapper
 from sdcm.utils.k8s.chaos_mesh import ChaosMesh
-from sdcm.utils.session import create_retry_session
 from sdcm.utils.remote_logger import (
-    get_system_logging_thread,
     CertManagerLogger,
-    ScyllaOperatorLogger,
-    KubectlClusterEventsLogger,
-    ScyllaManagerLogger,
-    KubernetesWrongSchedulingLogger,
     HaproxyIngressLogger,
+    KubectlClusterEventsLogger,
+    KubernetesWrongSchedulingLogger,
+    ScyllaManagerLogger,
+    ScyllaOperatorLogger,
+    get_system_logging_thread,
 )
+from sdcm.utils.session import create_retry_session
 from sdcm.utils.sstable.load_utils import SstableLoadUtils
 from sdcm.utils.version_utils import ComparableScyllaOperatorVersion, ComparableScyllaVersion
 from sdcm.wait import wait_for
-from sdcm.cluster_k8s.operator_monitoring import ScyllaOperatorLogMonitoring
-
 
 ANY_KUBERNETES_RESOURCE = Union[
     Resource,
@@ -2240,9 +2239,6 @@ class BasePodContainer(cluster.BaseNode):
         # NOTE: We don't support IPv6 for k8s-* backends
         return ""
 
-    def restart(self):
-        raise NotImplementedError("Not implemented yet")  # TODO: implement this method.
-
     def hard_reboot(self):
         self.k8s_cluster.kubectl(
             f"delete pod {self.name} --now",
@@ -2285,15 +2281,11 @@ class BasePodContainer(cluster.BaseNode):
         return self.node_name
 
     def terminate_k8s_node(self):
-        """
-        Delete kubernetes node, which will terminate scylla node that is running on it
-        """
+        """Delete kubernetes node, which will terminate scylla node that is running on it"""
         self.k8s_cluster.kubectl(f"delete node {self.node_name} --now", timeout=self.pod_terminate_timeout * 60 + 10)
 
     def terminate_k8s_host(self):
-        """
-        Terminate kubernetes node via cloud API (like GCE/EC2), which will terminate scylla node that is running on it
-        """
+        """Terminate kubernetes node via cloud API (like GCE/EC2), which will terminate scylla node that is running on it"""
         raise NotImplementedError("To be overridden in child class")
 
     @staticmethod
@@ -2311,9 +2303,7 @@ class BaseScyllaPodContainer(BasePodContainer):
 
     @property
     def proposed_scylla_yaml(self) -> ScyllaYaml:
-        """
-        For kubernetes there is no node-specific scylla.yaml, only cluster-wide
-        """
+        """For kubernetes there is no node-specific scylla.yaml, only cluster-wide"""
         return self.k8s_cluster.proposed_scylla_yaml
 
     @property
@@ -2953,9 +2943,7 @@ class ScyllaPodCluster(cluster.BaseScyllaCluster, PodCluster):
         )
 
     def get_scylla_cluster_value(self, path: str, dc_idx: int = 0) -> Optional[ANY_KUBERNETES_RESOURCE]:
-        """
-        Get scylla cluster value from kubernetes API.
-        """
+        """Get scylla cluster value from kubernetes API."""
         cluster_data = self._k8s_scylla_cluster_api(dc_idx=dc_idx).get(
             namespace=self.namespace, name=self.scylla_cluster_name
         )
@@ -3333,7 +3321,7 @@ class ScyllaPodCluster(cluster.BaseScyllaCluster, PodCluster):
                     return False
             return True
 
-    def restart_scylla(self, nodes=None, random_order=False):
+    def restart_scylla(self, nodes=None, random_order=False, *, random_generator: random.Random | None = None):
         nodes = nodes or self.nodes
         for i, k8s_cluster in enumerate(self.k8s_clusters):
             current_k8s_cluster_nodes = [node for node in nodes if node.dc_idx == i]
@@ -3353,7 +3341,8 @@ class ScyllaPodCluster(cluster.BaseScyllaCluster, PodCluster):
             readiness_timeout = self.get_nodes_reboot_timeout(len(current_k8s_cluster_nodes))
             statefulsets = KubernetesOps.list_statefulsets(k8s_cluster, namespace=self.namespace)
             if random_order:
-                random.shuffle(statefulsets)
+                random_generator = random_generator or random.Random()
+                random_generator.shuffle(statefulsets)
             for statefulset in statefulsets:
                 k8s_cluster.kubectl(
                     f"rollout status statefulset/{statefulset.metadata.name} "

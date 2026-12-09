@@ -3,12 +3,11 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
-
 from azure.core.exceptions import AzureError, HttpResponseError
 
 from sdcm.provision.azure.kms_provider import AzureKmsProvider
 from sdcm.provision.azure.virtual_machine_provider import VirtualMachineProvider
-from sdcm.provision.provisioner import ProvisionError, InstanceDefinition
+from sdcm.provision.provisioner import InstanceDefinition, ProvisionError
 
 
 @pytest.fixture
@@ -191,6 +190,22 @@ def test_access_policies_include_tenant_id(mock_logger, kms_provider, azure_serv
     for policy in access_policies:
         assert "tenantId" in policy, "Access policy must include tenantId"
         assert policy["tenantId"] == vault_tenant_id, "Access policy tenant_id must match vault tenantId"
+
+
+def test_get_vault_uri_asks_arm_on_minicloud_only(kms_provider, azure_service_mock):
+    azure_service_mock.minicloud_endpoint = "https://localhost:5443"
+    azure_service_mock.keyvault.vaults.get.return_value.properties.vault_uri = (
+        "https://localhost:5443/keyvault/test-vault-eastus/"
+    )
+    assert (
+        kms_provider.get_vault_uri("eastus", azure_service_mock) == "https://localhost:5443/keyvault/test-vault-eastus/"
+    )
+    azure_service_mock.keyvault.vaults.get.assert_called_once_with(
+        resource_group_name="test-rg", vault_name="test-vault-eastus"
+    )
+    azure_service_mock.minicloud_endpoint = None
+    assert kms_provider.get_vault_uri("eastus", azure_service_mock) == "https://test-vault-eastus.vault.azure.net/"
+    azure_service_mock.keyvault.vaults.get.assert_called_once()
 
 
 def test_vm_creation_fails_when_kms_returns_none(vm_provider, mock_ssh_key):

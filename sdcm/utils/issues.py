@@ -1,10 +1,10 @@
+import csv
+import logging
 import re
 import sys
-import csv
 import warnings
-import logging
-from functools import lru_cache, cache, cached_property
 from dataclasses import dataclass
+from functools import cache, cached_property, lru_cache
 from typing import NamedTuple
 
 import github
@@ -157,7 +157,8 @@ class JiraIssueRetriever:
     @lru_cache
     def get_issue(self, issue_id: str) -> Issue | None:
         try:
-            return self.s3_cache.get_issue(issue_id)
+            if (issue := self.s3_cache.get_issue(issue_id)) is not None:  # a miss falls through to the live API
+                return issue
         except Exception as ex:  # noqa: BLE001
             warnings.warn(f"failed to get issue from cache: {ex}", DeprecationWarning)
 

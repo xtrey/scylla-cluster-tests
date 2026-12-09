@@ -6,12 +6,12 @@ import pytest
 from sdcm.exceptions import DatacenterNotResolvedError
 from sdcm.utils import replication_strategy_utils as replication_strategy_utils_module
 from sdcm.utils.replication_strategy_utils import (
-    temporary_replication_strategy_setter,
-    SimpleReplicationStrategy,
+    DataCenterTopologyRfControl,
+    LocalReplicationStrategy,
     NetworkTopologyReplicationStrategy,
     ReplicationStrategy,
-    LocalReplicationStrategy,
-    DataCenterTopologyRfControl,
+    SimpleReplicationStrategy,
+    temporary_replication_strategy_setter,
 )
 
 
@@ -149,7 +149,8 @@ class TestReplicationStrategySetter:
 
 class DcNode:
     """Node stub whose `.datacenter` returns successive values, simulating a driver
-    metadata refresh that resolves the datacenter only after a few reads."""
+    metadata refresh that resolves the datacenter only after a few reads.
+    """
 
     def __init__(self, datacenter_values, name="node-1", dc_idx=0):
         self.name = name
@@ -210,3 +211,24 @@ def test_get_keyspaces_to_decrease_rf_raises_clear_error_when_datacenter_unresol
         rf_control._get_keyspaces_to_decrease_rf(session=session)
 
     session.execute.assert_not_called()
+
+
+RACK_LIST_DESCRIBE = (
+    "CREATE KEYSPACE ks WITH replication = {'class': 'org.apache.cassandra.locator.NetworkTopologyStrategy', "
+    "'DC1': ['RACK1', 'RACK2'], 'DC2': '3'} AND durable_writes = true AND tablets = {'enabled': true};"
+)
+
+
+def test_network_topology_strategy_with_rack_lists():
+    strategy = ReplicationStrategy.from_string(RACK_LIST_DESCRIBE)
+    expected = "{'class': 'NetworkTopologyStrategy', 'DC1': ['RACK1', 'RACK2'], 'DC2': 3}"
+    assert str(strategy) == expected
+    assert strategy.replication_factors == [2, 3]
+    assert str(ReplicationStrategy.from_string(f"replication = {strategy}")) == expected
+
+
+def test_network_topology_strategy_drop_dc_with_rack_lists():
+    strategy = ReplicationStrategy.from_string(RACK_LIST_DESCRIBE)
+    rollback = NetworkTopologyReplicationStrategy(**{**strategy.replication_factors_per_dc, "DC2": 0})
+    assert str(rollback) == "{'class': 'NetworkTopologyStrategy', 'DC1': ['RACK1', 'RACK2'], 'DC2': 0}"
+    assert rollback.replication_factors == [2, 0]

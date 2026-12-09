@@ -14,7 +14,7 @@
 import re
 from textwrap import dedent
 
-from sdcm.utils.apt import APT_LOCK_TIMEOUT, apt_lock_wait
+from sdcm.utils.apt import APT_UPDATE_LOCK_WAIT, APT_UPDATE_TIME_BUDGET, apt_cmd, apt_lock_wait
 from sdcm.utils.curl import curl_with_retry
 from sdcm.utils.rpm import rpm_lock_wait
 
@@ -169,7 +169,7 @@ sinks:
     sct-runner:
         type: vector
         inputs: [filter_suppress_warnings]
-        address: {host}:{port}
+        address: http://{host}:{port}
         healthcheck: false
     prometheus:
         type: prometheus_exporter
@@ -194,7 +194,7 @@ TimeoutStopSec=90s
 EOF
         systemctl daemon-reload
 
-        systemctl restart vector || echo "WARNING: vector.service restart failed, will be reconfigured later by configure_remote_logging"
+        systemctl restart vector || echo "WARNING: vector.service restart failed, SCT checks the service after this script"
     """).format(
         host=host,
         port=port,
@@ -313,23 +313,31 @@ def update_repo_cache():
             done
             rm -rf /var/cache/yum/
         elif apt-get --help 2>/dev/null 1>&2 ; then
-            echo "Cleaning apt cache..."
-            for n in 1 2 3 4 5 6 7 8 9; do
-                {apt_lock_wait()}
-                if apt-get -o DPkg::Lock::Timeout={APT_LOCK_TIMEOUT} clean; then
-                    break
-                fi
-                sleep $(backoff $n)
-            done
-            rm -rf /var/cache/apt/
+            # one time limit for the whole refresh: the cleanup, the update and their lock waits
+            _apt_deadline=$((SECONDS + {APT_UPDATE_TIME_BUDGET}))
+            _apt_retry_until_deadline() {{
+                local name=$1
+                shift
+                local n=0
+                while [ $SECONDS -lt $_apt_deadline ]; do
+                    n=$((n + 1))
+                    {apt_lock_wait(lock_timeout=APT_UPDATE_LOCK_WAIT)}
+                    local time_left=$((_apt_deadline - SECONDS))
+                    if [ $time_left -le 0 ]; then
+                        break
+                    fi
+                    if timeout --kill-after=10s $time_left "$@"; then
+                        return 0
+                    fi
+                    sleep $(backoff $n)
+                done
+                echo "WARNING: $name did not succeed in {APT_UPDATE_TIME_BUDGET} seconds, giving up"
+            }}
 
-            for n in 1 2 3 4 5 6 7 8 9; do
-                {apt_lock_wait()}
-                if apt-get -o DPkg::Lock::Timeout={APT_LOCK_TIMEOUT} -y update; then
-                    break
-                fi
-                sleep $(backoff $n)
-            done
+            echo "Cleaning apt cache..."
+            _apt_retry_until_deadline "apt-get clean" {apt_cmd("clean", dpkg_options=False)}
+            rm -rf /var/cache/apt/
+            _apt_retry_until_deadline "apt-get update" {apt_cmd("-y update", dpkg_options=False)}
         else
             echo "Unsupported distro"
         fi
@@ -663,6 +671,70 @@ def guest_firewall_needs_disabling(params) -> bool:
         True when the backend is one of `BACKENDS_WITH_A_FIREWALL_TO_DISABLE`.
     """
     return params.get("cluster_backend") in BACKENDS_WITH_A_FIREWALL_TO_DISABLE
+
+
+CVE_2026_98432_NFT_TABLE = "cve_2026_98432"
+
+
+def apply_cve_2026_98432_mitigation() -> str:
+    """Drop incoming IPv4 TCP packets with IP options, the RHSB-2026-016 mitigation for CVE-2026-98432.
+
+    Until Ubuntu ships a fixed kernel (SCT-1412). The rule matches only packets whose IP header
+    carries options. TCP options (MSS, SACK, timestamps, window scaling) are in the TCP header and
+    pass, so SSH and every other connection SCT makes keep working.
+
+    The rule lives in its own table, loaded by its own systemd unit, so it survives a reboot and
+    `disable_firewall()`, which disables `nftables.service` and flushes the iptables tables. The
+    file deletes the table before it adds it, so running the script again doesn't duplicate the rule.
+
+    The unit sets `DefaultDependencies=no`, like Debian's `nftables.service`. Without it the unit is
+    ordered after `sysinit.target`, while cloud-init's network stage runs before `sysinit.target` and
+    starts `systemd-networkd-wait-online`, which waits on `network-pre.target`, which waits on this
+    unit: the boot hangs on clouds where cloud-init waits for the network (OCI).
+
+    Remove it with `systemctl disable --now sct-cve-2026-98432` once the fixed kernel is in.
+
+    Returns:
+        The shell script which installs and starts the mitigation. It does nothing on a host without `nft`.
+    """
+    table = CVE_2026_98432_NFT_TABLE
+    return dedent(f"""\
+    if ! command -v nft >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+        apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables || true
+    fi
+    if command -v nft >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1; then
+    mkdir -p /etc/sct
+    cat > /etc/sct/{table}.nft <<'SCT_CVE_EOF'
+    table inet {table}
+    delete table inet {table}
+    table inet {table} {{
+        chain input {{
+            type filter hook input priority -310; policy accept;
+            ip protocol tcp ip hdrlength > 5 counter drop
+        }}
+    }}
+    SCT_CVE_EOF
+    cat > /etc/systemd/system/sct-cve-2026-98432.service <<'SCT_CVE_EOF'
+    [Unit]
+    Description=RHSB-2026-016 mitigation for CVE-2026-98432 (drop IPv4 TCP with IP options)
+    DefaultDependencies=no
+    Before=network-pre.target shutdown.target
+    Wants=network-pre.target
+    Conflicts=shutdown.target
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=nft -f /etc/sct/{table}.nft
+    ExecStop=-nft delete table inet {table}
+
+    [Install]
+    WantedBy=multi-user.target
+    SCT_CVE_EOF
+    systemctl daemon-reload || true
+    systemctl enable --now sct-cve-2026-98432.service || true
+    fi
+    """)
 
 
 def disable_firewall() -> str:

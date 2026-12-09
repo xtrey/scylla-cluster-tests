@@ -18,18 +18,18 @@ from cassandra import InvalidRequest
 from cassandra.query import SimpleStatement
 
 from sdcm.exceptions import UnsupportedNemesis
-from sdcm.nemesis import NemesisBaseClass, target_data_nodes, target_all_nodes
+from sdcm.nemesis import NemesisBaseClass, target_all_nodes, target_data_nodes
 from sdcm.nemesis.utils.indexes import (
     ViewFinishedBuildingException,
     base_table_has_rows_with_column,
-    get_random_column_name,
     create_index,
-    wait_for_index_to_be_built,
-    verify_query_by_index_works,
-    drop_index,
-    wait_for_view_to_be_built,
-    drop_materialized_view,
     create_materialized_view_for_random_column,
+    drop_index,
+    drop_materialized_view,
+    get_random_column_name,
+    verify_query_by_index_works,
+    wait_for_index_to_be_built,
+    wait_for_view_to_be_built,
     wait_materialized_view_building_tasks_started,
 )
 from sdcm.nemesis.utils.node_allocator import NemesisNodeAllocationError
@@ -37,8 +37,8 @@ from sdcm.sct_events.group_common_events import (
     decorate_with_context,
     suppress_expected_unavailability_errors,
 )
-from sdcm.utils.adaptive_timeouts import adaptive_timeout, Operations
-from sdcm.utils.common import sleep_for_percent_of_duration
+from sdcm.utils.adaptive_timeouts import Operations, adaptive_timeout
+from sdcm.utils.common import clear_snapshots, sleep_for_percent_of_duration
 from sdcm.utils.context_managers import DbNodeLogger
 from sdcm.utils.diagnostic_collector.handlers import EventExceptionHandler
 from sdcm.utils.diagnostic_collector.manager import collect_diagnostics
@@ -53,12 +53,19 @@ LOGGER = logging.getLogger(__name__)
 
 @target_data_nodes
 class CreateIndexNemesis(NemesisBaseClass):
+    """
+    Create an index on a random column of the table with the most partitions and wait until it is built.
+
+    Verify the index can be used in a query, then drop it.
+    """
+
     disruptive = False
     schema_changes = True
     free_tier_set = True
     supports_high_disk_utilization = False  # Creating an Index consumes disk space
 
     def precheck(self, node) -> str | None:
+        """Skip with parallel nemeses (scylladb/scylladb#21695) and on tablets with old Scylla versions."""
         if self.runner.cluster.nemesis_count > 1 and SkipPerIssues(
             issues="https://github.com/scylladb/scylladb/issues/21695", params=self.runner.tester.params
         ):
@@ -72,10 +79,7 @@ class CreateIndexNemesis(NemesisBaseClass):
         return None
 
     def disrupt(self):
-        """
-        Create index on a random column (regular or static) of a table with the most number of partitions and wait until it gets build.
-        Then verify it can be used in a query. Finally, drop the index.
-        """
+        """Create an index on a random column, wait for it to build, verify it is used in a query and drop it."""
         with (
             self.runner.cluster.cql_connection_patient(self.runner.target_node, connect_timeout=300) as session,
             collect_diagnostics(MVDiagnosticCollector(session, exception_handler=EventExceptionHandler())),
@@ -85,7 +89,12 @@ class CreateIndexNemesis(NemesisBaseClass):
                 raise UnsupportedNemesis("No table found to create index on")
             ks, cf = self.runner.random.choice(ks_cf_list).split(".")
             column = get_random_column_name(
-                session, ks, cf, filter_out_static_columns=True, filter_out_column_types=["counter"]
+                session,
+                ks,
+                cf,
+                filter_out_static_columns=True,
+                filter_out_column_types=["counter"],
+                random_generator=self.runner.random,
             )
             if not column:
                 raise UnsupportedNemesis("No column found to create index on")
@@ -122,16 +131,23 @@ class CreateIndexNemesis(NemesisBaseClass):
                 ):
                     self.runner.actions_log.info(f"Drop {index_name} index")
                     drop_index(session, ks, index_name)
+                with self.runner.action_log_scope(
+                    f"Clear {ks}.{index_name}_index pre-drop snapshots on all data nodes"
+                ):
+                    clear_snapshots(self.runner.cluster.data_nodes, "pre-drop-", ks, f"{index_name}_index")
 
 
 @target_data_nodes
 class AddRemoveMvNemesis(NemesisBaseClass):
+    """Create a materialized view while the target node is down, start the node, repair it, query the view and drop it."""
+
     disruptive = True
     schema_changes = True
     free_tier_set = True
     supports_high_disk_utilization = False  # Creating an MV consumes disk space
 
     def precheck(self, node) -> str | None:
+        """Skip on tablets with Scylla 2025.3 and older."""
         # Disable MV tests with tablets.
         if is_tablets_feature_enabled(node):
             if ComparableScyllaVersion(node.scylla_version) <= ComparableScyllaVersion("2025.3.99"):
@@ -140,12 +156,7 @@ class AddRemoveMvNemesis(NemesisBaseClass):
         return None
 
     def disrupt(self):
-        """
-        Create a Materialized view on an existing table while a node is down.
-        Take node up and run a repair.
-        Verify the MV can be used in a query.
-        Finally, drop the MV.
-        """
+        """Create a materialized view while the target node is down, bring the node back, repair and drop the view."""
         free_nodes = [node for node in self.runner.cluster.data_nodes if not node.running_nemesis]
         if not free_nodes:
             raise UnsupportedNemesis("Not enough free nodes for nemesis. Skipping.")
@@ -171,7 +182,9 @@ class AddRemoveMvNemesis(NemesisBaseClass):
                     collect_diagnostics(MVDiagnosticCollector(session, exception_handler=EventExceptionHandler())),
                 ):
                     try:
-                        create_materialized_view_for_random_column(session, ks_name, base_table_name, view_name)
+                        create_materialized_view_for_random_column(
+                            session, ks_name, base_table_name, view_name, random_generator=self.runner.random
+                        )
                     except Exception as error:
                         self.runner.log.warning("Failed creating a materialized view: %s", error)
                         raise
@@ -198,6 +211,10 @@ class AddRemoveMvNemesis(NemesisBaseClass):
                     finally:
                         with self.runner.action_log_scope("Drop materialized view"):
                             drop_materialized_view(session, ks_name, view_name)
+                        with self.runner.action_log_scope(
+                            f"Clear {ks_name}.{view_name} pre-drop snapshots on all data nodes"
+                        ):
+                            clear_snapshots(self.runner.cluster.data_nodes, "pre-drop-", ks_name, view_name)
             except Exception:
                 # Covers both a failed cql_connection_patient (node never restarted otherwise) and
                 # any failure surfaced from inside the session block (start_scylla is a no-op if
@@ -208,12 +225,20 @@ class AddRemoveMvNemesis(NemesisBaseClass):
 
 @target_all_nodes
 class KillMVBuildingCoordinator(NemesisBaseClass):
+    """
+    Create a materialized view on a tablets table and kill the topology coordinator repeatedly while the view builds.
+
+    The topology coordinator also coordinates view building, so a newly elected one must finish building the view.
+    Verify the view is built and can be queried, then drop it.
+    """
+
     disruptive = True
     schema_changes = True
     topology_changes = True
     supports_high_disk_utilization = False  # Creating an MV consumes disk space
 
     def precheck(self, node) -> str | None:
+        """Require consistent topology changes and tablets with views enabled."""
         if not node.raft.is_consistent_topology_changes_enabled:
             return "Consistent topology changes feature is disabled"
 
@@ -228,15 +253,7 @@ class KillMVBuildingCoordinator(NemesisBaseClass):
 
     @decorate_with_context(suppress_expected_unavailability_errors)
     def disrupt(self):
-        """
-        MV building coordinator is responsible for building MV from base table in
-        keyspaces with tablets enabled and located on the same node as raft topology coordinator.
-        If mv building coordinator is died during the mv building process, new mv building coordinator
-        as (group0 leader and raft topology coordinator) should be elected and mv building process continue.
-
-        Nemesis kill mv building coordinator several times while materialized view is being built,
-        and validate that after the node is restarted, the view is successfully built.
-        """
+        """Create a materialized view and kill the topology coordinator while it builds, then verify the view."""
         ks_cfs = self.runner.cluster.get_non_system_ks_cf_with_tablets_list(
             db_node=self.runner.target_node,
             filter_empty_tables=True,
@@ -254,7 +271,8 @@ class KillMVBuildingCoordinator(NemesisBaseClass):
 
         with (
             self.runner.node_allocator.run_nemesis(
-                node_list=self.runner.cluster.nodes, nemesis_label="Verification node for MV"
+                node_list=self.runner.cluster.nodes,
+                nemesis_label="Verification node for MV",
             ) as working_node,
             self.runner.cluster.cql_connection_patient(node=working_node, connect_timeout=600) as session,
             collect_diagnostics(MVDiagnosticCollector(session, exception_handler=EventExceptionHandler())),
@@ -262,10 +280,14 @@ class KillMVBuildingCoordinator(NemesisBaseClass):
             ks_name, base_table_name = self.runner.random.choice(ks_cfs).split(".")
             view_name = f"{base_table_name}_view_{str(uuid4())[:8]}"
             try:
-                column = create_materialized_view_for_random_column(session, ks_name, base_table_name, view_name)
+                column = create_materialized_view_for_random_column(
+                    session, ks_name, base_table_name, view_name, random_generator=self.runner.random
+                )
                 wait_materialized_view_building_tasks_started(session, ks_name, view_name)
             except ViewFinishedBuildingException:
                 drop_materialized_view(session, ks_name, view_name)
+                with self.runner.action_log_scope(f"Clear {ks_name}.{view_name} pre-drop snapshots on all data nodes"):
+                    clear_snapshots(self.runner.cluster.data_nodes, "pre-drop-", ks_name, view_name)
                 raise UnsupportedNemesis(
                     f"Skip nemesis because view {ks_name}.{view_name} has already finished building"
                 )
@@ -307,3 +329,5 @@ class KillMVBuildingCoordinator(NemesisBaseClass):
                     )
             finally:
                 drop_materialized_view(session, ks_name, view_name)
+                with self.runner.action_log_scope(f"Clear {ks_name}.{view_name} pre-drop snapshots on all data nodes"):
+                    clear_snapshots(self.runner.cluster.data_nodes, "pre-drop-", ks_name, view_name)

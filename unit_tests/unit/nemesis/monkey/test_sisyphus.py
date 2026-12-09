@@ -10,9 +10,9 @@ import pytest
 
 from sdcm.nemesis.monkey.runners import SisyphusMonkey
 from sdcm.nemesis.utils.node_allocator import NemesisNodeAllocator
-from unit_tests.unit.nemesis import TestNemesisClass
-from unit_tests.unit.nemesis.fake_cluster import FakeTester, PARAMS, Cluster, Node
 from unit_tests.lib.fake_tester import ClusterTesterForTests
+from unit_tests.unit.nemesis import TestNemesisClass
+from unit_tests.unit.nemesis.fake_cluster import PARAMS, Cluster, FakeTester, Node
 
 
 # Use multiple inheritance to ensure we override registry after Nemesis but before Sisyphus
@@ -42,6 +42,18 @@ def tester(tmp_path):
     cluster_tester.params["nemesis_multiply_factor"] = 1
     cluster_tester.nemesis_allocator = NemesisNodeAllocator(cluster_tester)
     return cluster_tester
+
+
+@pytest.mark.parametrize("seed", [pytest.param(0, id="seed-zero"), pytest.param(7, id="any-seed")])
+def test_same_seed_yields_same_disruption_order(seed):
+    """Two runners built with the same nemesis_seed shuffle the disruptions identically, including
+    seed 0, which used to be treated as "no seed" and fell back to an unseeded generator.
+    """
+    first = FakeSisyphusMonkey(FakeTester(params=PARAMS), nemesis_seed=seed)
+    second = FakeSisyphusMonkey(FakeTester(params=PARAMS), nemesis_seed=seed)
+
+    assert first.nemesis_seed == seed
+    assert first._disruption_list_names == second._disruption_list_names
 
 
 def test_disruptions_list(get_sisyphus):
@@ -302,7 +314,8 @@ def test_build_disruptions_by_name(disruptions, expected_error):
 def test_build_disruptions_by_name_selector_excludes_one():
     """A name that exists but is filtered out by the active nemesis_selector is skipped
     with a warning, not raised as an error -- distinct from a name that matches no class
-    at all."""
+    at all.
+    """
     tester = FakeTester()
     # flag_b only matches CustomNemesisB, so CustomNemesisA is excluded by the selector.
     nemesis = CustomNemesisByName(
@@ -313,7 +326,8 @@ def test_build_disruptions_by_name_selector_excludes_one():
 
 def test_build_disruptions_by_name_selector_excludes_all():
     """When the active selector excludes every requested name, construction raises instead
-    of silently leaving an empty disruptions_list for call_next_nemesis to assert on later."""
+    of silently leaving an empty disruptions_list for call_next_nemesis to assert on later.
+    """
     tester = FakeTester()
     with pytest.raises(ValueError, match="No nemesis left"):
         CustomNemesisByName(tester, None, disruptions=["CustomNemesisA", "CustomNemesisB"], nemesis_selector="flag_d")

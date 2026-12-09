@@ -165,7 +165,8 @@ def test_prepare_test_table_runs_stress_on_requested_keyspace(common_prepare_tes
 def test_truncate_monkey_uses_timeout_suffix(truncate_runner):
     monkey = TruncateMonkey(truncate_runner)
 
-    monkey.disrupt()
+    with patch(f"{MODULE}.clear_snapshots") as mock_clear:
+        monkey.disrupt()
 
     target = truncate_runner.target_node
     target.run_nodetool.assert_called_once_with("flush")
@@ -173,6 +174,9 @@ def test_truncate_monkey_uses_timeout_suffix(truncate_runner):
     cmd = target.run_cqlsh.call_args.kwargs["cmd"]
     assert "TRUNCATE ks_truncate.standard1" in cmd
     assert "USING TIMEOUT 600s" in cmd
+    mock_clear.assert_called_once_with(
+        truncate_runner.cluster.data_nodes, keyspace="ks_truncate", table="standard1", tag_suffix="-standard1"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -181,15 +185,21 @@ def test_truncate_monkey_uses_timeout_suffix(truncate_runner):
 
 
 def test_truncate_large_partition_runs_bench_and_truncates(truncate_large_monkey):
-    truncate_large_monkey.disrupt()
+    truncate_large_monkey.runner.tester.reliable_replication_factor = 1
+    with patch(f"{MODULE}.clear_snapshots") as mock_clear:
+        truncate_large_monkey.disrupt()
 
     runner = truncate_large_monkey.runner
     runner.tester.run_stress_thread.assert_called_once()
     stress_cmd = runner.tester.run_stress_thread.call_args.kwargs["stress_cmd"]
     assert "scylla-bench" in stress_cmd
+    assert "-replication-factor=1 " in stress_cmd
     runner.target_node.run_nodetool.assert_called_once_with("flush")
     cmd = runner.target_node.run_cqlsh.call_args.kwargs["cmd"]
     assert "TRUNCATE ks_truncate_large_partition.test_table" in cmd
+    mock_clear.assert_called_once_with(
+        runner.cluster.data_nodes, keyspace="ks_truncate_large_partition", table="test_table", tag_suffix="-test_table"
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -14,16 +14,17 @@
 import logging
 from functools import cached_property
 
-import jenkins
-import click
 import boto3
 import botocore
+import click
+import jenkins
 import requests
 
 from sdcm.keystore import KeyStore
 from sdcm.sct_config import AWS_SUPPORTED_REGIONS
-from sdcm.sct_runner import AwsSctRunner, AwsFipsSctRunner
+from sdcm.sct_runner import BUILDER_KEEP_HOURS, AwsFipsSctRunner, AwsSctRunner
 from sdcm.utils.aws_region import AwsRegion
+from sdcm.utils.builder_access import get_builder_ssh_sources
 from sdcm.utils.common import wait_ami_available
 
 LOGGER = logging.getLogger(__name__)
@@ -71,7 +72,7 @@ EC2FleetCloud ec2FleetCloud = new EC2FleetCloud(
   config.numExecutors, // numExecutors
   false, // addNodeOnlyIfRunning
   true, // restrictUsage allow execute only jobs with proper label
-  "10", // maxTotalUses
+  "1", // maxTotalUses: one build per builder
   true, // disableTaskResubmit,
   600, // initOnlineTimeoutSec,
   60, // initOnlineCheckIntervalSec,
@@ -98,7 +99,7 @@ jenkins.save()
 class AwsBuilder:
     NUM_CPUS = 2
     NUM_EXECUTORS = 1
-    VERSION = "v4"
+    VERSION = "v8"
 
     def __init__(self, region: AwsRegion, params=None, number=1):
         self.region = region
@@ -147,7 +148,7 @@ class AwsBuilder:
                 ],
                 "ImageId": runner.image.id,
                 "KeyName": self.region.SCT_KEY_PAIR_NAME,
-                "SecurityGroupIds": [self.region.sct_ssh_security_group.id, self.region.sct_security_group.id],
+                "SecurityGroupIds": [self.region.builder_security_group.id],
                 "TagSpecifications": [
                     {
                         "ResourceType": "instance",
@@ -238,12 +239,15 @@ class AwsBuilder:
         click.secho(f"{self.region.region_name}: create_auto_scaling_group")
         try:
             asg_client = boto3.client("autoscaling", region_name=self.region.region_name)
-            subnet_ids = [self.region.sct_subnet(region_az=az).subnet_id for az in self.region.availability_zones]
+            # AWS adds zones to a region (eu-west-2d) before SCT has a subnet there: use only zones with one
+            subnets = {az: self.region.sct_subnet(region_az=az) for az in self.region.availability_zones}
+            subnets = {az: subnet for az, subnet in subnets.items() if subnet}
+            subnet_ids = [subnet.subnet_id for subnet in subnets.values()]
             asg_client.create_auto_scaling_group(
                 AutoScalingGroupName=self.name,
                 MinSize=0,
                 MaxSize=200,
-                AvailabilityZones=self.region.availability_zones,
+                AvailabilityZones=list(subnets),
                 VPCZoneIdentifier=",".join(subnet_ids),
                 MixedInstancesPolicy=self.mixed_instances_policy,
                 Tags=[
@@ -251,7 +255,7 @@ class AwsBuilder:
                     {"Key": "NodeType", "Value": "builder", "PropagateAtLaunch": True},
                     {"Key": "RunByUser", "Value": "qa", "PropagateAtLaunch": True},
                     {"Key": "billing_project", "Value": "sct-builders", "PropagateAtLaunch": True},
-                    {"Key": "keep", "Value": "alive", "PropagateAtLaunch": True},
+                    {"Key": "keep", "Value": BUILDER_KEEP_HOURS, "PropagateAtLaunch": True},
                     {"Key": "keep_action", "Value": "terminate", "PropagateAtLaunch": True},
                 ],
             )
@@ -294,6 +298,7 @@ class AwsBuilder:
         assert not res.text
 
     def configure_auto_scaling_group(self):
+        self.region.ensure_builder_security_group(get_builder_ssh_sources())
         self.create_launch_template()
         self.create_auto_scaling_group()
         self.add_scaling_group_to_jenkins()
@@ -323,7 +328,7 @@ class AwsCiBuilder(AwsBuilder):
 class AwsFipsCiBuilder(AwsBuilder):
     NUM_CPUS = 2
     NUM_EXECUTORS = 1
-    VERSION = "v4-fibs"
+    VERSION = "v8-fibs"
 
     @cached_property
     def name(self):

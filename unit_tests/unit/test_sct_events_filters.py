@@ -11,18 +11,23 @@
 #
 # Copyright (c) 2020 ScyllaDB
 
-import re
+import contextlib
 import pickle
+import re
 import unittest.mock
 
 import pytest
 
 import upgrade_test
 from sdcm.sct_events import Severity
-from sdcm.sct_events.filters import DbEventsFilter, EventsFilter, EventsSeverityChangerFilter
 from sdcm.sct_events.database import DatabaseLogEvent
+from sdcm.sct_events.filters import DbEventsFilter, EventsFilter, EventsSeverityChangerFilter
 from sdcm.sct_events.group_common_events import (
+    ignore_aborted_snapshot_upload_storage_io_errors,
     ignore_drop_table_during_repair_errors,
+    ignore_raft_applier_gate_closed_errors,
+    ignore_raft_topology_cmd_failing,
+    ignore_take_snapshot_failing,
     oversized_allocation_filter,
 )
 
@@ -197,6 +202,159 @@ def test_ignore_drop_table_during_repair_errors(events_function_scope):  # noqa:
     assert not db_events_filter.eval_filter(other_event_class_with_same_line)
 
 
+@contextlib.contextmanager
+def open_filters(filters_context):
+    published = []
+    with (
+        unittest.mock.patch.object(EventsFilter, "publish", autospec=True, side_effect=published.append),
+        filters_context(),
+    ):
+        yield list(published)
+    for events_filter in published:
+        events_filter.dont_publish()
+
+
+@pytest.fixture
+def aborted_snapshot_upload_filters():
+    with (
+        unittest.mock.patch("sdcm.sct_events.group_common_events.TestConfig"),
+        unittest.mock.patch("sdcm.sct_events.group_common_events.SkipPerIssues", return_value=True),
+        open_filters(ignore_aborted_snapshot_upload_storage_io_errors) as filters,
+    ):
+        yield filters
+
+
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        pytest.param(
+            "storage_io_error (S3 error (seastar::abort_requested_exception (abort requested)))",
+            True,
+            id="s3-abort-old-format",
+        ),
+        pytest.param(
+            "storage_io_error: S3 error (seastar::abort_requested_exception: abort requested)",
+            True,
+            id="s3-abort-new-format",
+        ),
+        pytest.param(
+            "std::runtime_error (Failed to parse ETag list. Aborting multipart upload.)",
+            True,
+            id="etag-old-format",
+        ),
+        pytest.param(
+            "std::runtime_error: Failed to parse ETag list. Aborting multipart upload.",
+            True,
+            id="etag-new-format",
+        ),
+        pytest.param(
+            "storage_io_error: S3 error (std::system_error: Connection refused)",
+            False,
+            id="other-s3-error",
+        ),
+    ],
+)
+def test_ignore_aborted_snapshot_upload_storage_io_errors(aborted_snapshot_upload_filters, error, expected):
+    """Scylla 2026.4+ formats nested exceptions as "type: message" instead of "type (message)"."""
+    event = DatabaseLogEvent.DATABASE_ERROR().add_info(
+        node="node-1",
+        line_number=1,
+        line="2026-11-10T12:19:02.101+00:00 node-1 !ERR | scylla[9182]  [shard  2:bckp] snapshots - Error uploading "
+        "/var/lib/scylla/data/system_schema/keyspaces-abac5682dea631c5b535b3d6cffd0fb6/snapshots/"
+        f"sm_20261110121856UTC/mt-3h5e_0y37_0r7xs2rszw4thfq2wv-big-Data.db: {error}",
+    )
+
+    assert len(aborted_snapshot_upload_filters) == 2
+    for events_filter in aborted_snapshot_upload_filters:
+        events_filter.eval_filter(event)
+
+    assert (event.severity == Severity.WARNING) is expected
+
+
+def apply_filters(filters_context, event):
+    with open_filters(filters_context) as filters:
+        assert filters
+        for events_filter in filters:
+            events_filter.eval_filter(event)
+
+
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        pytest.param("streaming::stream_exception (Stream failed)", True, id="stream-exception-old-format"),
+        pytest.param("streaming::stream_exception: Stream failed", True, id="stream-exception-new-format"),
+        pytest.param("seastar::gate_closed_exception (gate closed)", True, id="gate-closed-old-format"),
+        pytest.param("seastar::gate_closed_exception: gate closed", True, id="gate-closed-new-format"),
+        pytest.param("std::runtime_error: Stream failed", False, id="other-exception"),
+    ],
+)
+def test_ignore_raft_topology_cmd_stream_ranges_failing(error, expected):
+    event = DatabaseLogEvent.stream_exception().add_info(
+        node="node-13",
+        line_number=1,
+        line="2026-11-04T15:38:25.019 node-13  !ERR | scylla[6919]  [shard 0: gms] raft_topology - "
+        f"raft_topology_cmd stream_ranges failed with: {error}",
+    )
+
+    apply_filters(ignore_raft_topology_cmd_failing, event)
+
+    assert (event.severity == Severity.WARNING) is expected
+
+
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        pytest.param("std::runtime_error (Keyspace ks1: snapshot snap1 already exists.)", True, id="old-format"),
+        pytest.param("std::runtime_error: Keyspace ks1: snapshot snap1 already exists.", True, id="new-format"),
+        pytest.param("std::runtime_error: Keyspace ks1 does not exist", False, id="other-error"),
+    ],
+)
+def test_ignore_take_snapshot_failing(error, expected):
+    event = DatabaseLogEvent.DATABASE_ERROR().add_info(
+        node="node-1",
+        line_number=1,
+        line=f"2026-11-04T15:38:25.019 node-1  !ERR | scylla[6919]  [shard 0:main] api - take_snapshot failed: {error}",
+    )
+
+    apply_filters(ignore_take_snapshot_failing, event)
+
+    assert (event.severity == Severity.WARNING) is expected
+
+
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        pytest.param(
+            "std::_Nested_exception<raft::state_machine_error> (State machine error at raft/server.cc:1230): "
+            "seastar::gate_closed_exception (gate closed)",
+            True,
+            id="old-format",
+        ),
+        pytest.param("State machine error at raft/server.cc:1916: gate closed", True, id="new-format"),
+        pytest.param(
+            "State machine error at raft/server.cc:1916: group0_state_machine gate closed", True, id="named-gate"
+        ),
+        pytest.param(
+            "std::_Nested_exception<raft::state_machine_error>: State machine error at raft/server.cc:1230: "
+            "seastar::abort_requested_exception: abort requested",
+            False,
+            id="other-error",
+        ),
+    ],
+)
+def test_ignore_raft_applier_gate_closed_errors(error, expected):
+    event = DatabaseLogEvent.DATABASE_ERROR().add_info(
+        node="node-13",
+        line_number=1,
+        line="2026-11-04T15:38:25.019 node-13  !ERR | scylla[6919]  [shard 0:strm] raft - "
+        f"[5a7f2f0e-1b2c-11ef-9f3e-1d8a2b3c4d5e] applier fiber stopped because of the error: {error}",
+    )
+
+    apply_filters(ignore_raft_applier_gate_closed_errors, event)
+
+    assert (event.severity == Severity.WARNING) is expected
+
+
 # Decoded backtrace of a real SCYLLADB-3114 event (rolling-upgrade-oci-image-test #5), trimmed: the symbol the
 # filters look for sits many lines below the first line of the event.
 ACK2_OVERSIZED_ALLOCATION_BACKTRACE = """\
@@ -309,7 +467,8 @@ def test_oversized_allocation_filter_for_one_node(node, symbol, expected):
 
 def test_upgrade_oversized_rpc_whole_run_filter(events_function_scope):  # noqa: ARG001
     """SCT-1048: the decoder writes the symbol into `event.backtrace` and leaves `event.line`
-    as the raw log line, so a filter on `event.line` never matches the symbol."""
+    as the raw log line, so a filter on `event.line` never matches the symbol.
+    """
     upgrade_test_stub = unittest.mock.MagicMock()
     upgrade_test_stub.params.scylla_version_upgrade_target = "2026.2.0"
 
@@ -348,7 +507,8 @@ def test_upgrade_per_node_oversized_rpc_filter_matches_only_its_node(events_func
 def test_events_severity_changer_filter_gce_first_boot_bind_race():
     """SCT-545/SCT-411: GCE first-boot posix_listen EADDRNOTAVAIL races (e.g. transient
     Prometheus API server bind failures) should be downgraded to WARNING by the filters
-    published from `enable_default_filters()` for the "gce" backend."""
+    published from `enable_default_filters()` for the "gce" backend.
+    """
     startup_failed_filter = EventsSeverityChangerFilter(
         new_severity=Severity.WARNING,
         event_class=DatabaseLogEvent,

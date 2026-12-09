@@ -14,6 +14,7 @@
 import logging
 import string
 from typing import Dict, List
+
 from invoke import Result
 
 from sdcm.provision.oci.constants import OCI_REGION_NAMES_MAPPING
@@ -24,11 +25,12 @@ from sdcm.provision.provisioner import (
     Provisioner,
     VmInstance,
 )
-from sdcm.utils.oci_region import OciRegion
 from sdcm.utils.oci_utils import (
+    SUPPORTED_REGIONS,
     OciService,
     get_oci_compartment_id,
 )
+lazy from sdcm.utils.oci_region import OciRegion  # lazy, or it closes a cycle: oci_region -> sdcm.provision -> here
 
 LOGGER = logging.getLogger(__name__)
 
@@ -37,7 +39,13 @@ class OciProvisioner(Provisioner):
     """Provides API for VM provisioning in Oracle Cloud Infrastructure (OCI), tuned for Scylla QA."""
 
     def __init__(
-        self, test_id: str, region: str, availability_zone: str, oci_service: OciService = OciService(), **config
+        self,
+        test_id: str,
+        region: str,
+        availability_zone: str,
+        oci_service: OciService = OciService(),
+        fallback_to_next_availability_zone: bool = False,
+        **config,
     ):
         availability_zone = self._convert_az_to_zone(availability_zone)
         region = OCI_REGION_NAMES_MAPPING.get(region, region)
@@ -45,7 +53,13 @@ class OciProvisioner(Provisioner):
         self._oci_service: OciService = oci_service
         self._cache: Dict[str, VmInstance] = {}
         self._compartment_id = get_oci_compartment_id()
-        self._vm_provider = VirtualMachineProvider(self._compartment_id, self._region, self._az, self._oci_service)
+        self._vm_provider = VirtualMachineProvider(
+            self._compartment_id,
+            self._region,
+            self._az,
+            self._oci_service,
+            _az_fallback=fallback_to_next_availability_zone,
+        )
         for instance_data in self._vm_provider.list_instances(test_id=self.test_id):
             try:
                 vm_instance = self._vm_provider.convert_to_vm_instance(instance_data, self)
@@ -69,22 +83,28 @@ class OciProvisioner(Provisioner):
     def discover_regions(
         cls, test_id: str = "", regions: list = None, oci_service: OciService = OciService(), **kwargs
     ) -> List["OciProvisioner"]:
-        """Discovers provisioners for given test id."""
+        """Discovers provisioners for given test id in each of the regions, or in all supported regions if none given.
+
+        A region that fails is logged and skipped, so the other regions are still searched.
+        """
         discovered_provisioners = []
-        target_regions = regions if regions else [oci_service.oci_credentials["region"]]
+        target_regions = regions if regions else SUPPORTED_REGIONS
         for region in target_regions:
-            provider = VirtualMachineProvider(get_oci_compartment_id(), region, "", oci_service)
-            instances = provider.list_instances(test_id)
-            found_azs = set()
-            for inst in instances:
-                # NOTE: Extract AD number from "ewbj:US-ASHBURN-AD-2" -> "2"
-                ad_name = inst.availability_domain
-                if ad_name:
-                    found_azs.add(ad_name.split("-")[-1])
-            if found_azs:
-                for az in found_azs:
-                    discovered_provisioners.append(cls(test_id, region, az, oci_service))
+            try:
+                discovered_provisioners.extend(cls._discover_region(test_id, region, oci_service))
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("Failed to discover OCI instances of test %s in region %s: %s", test_id, region, exc)
         return discovered_provisioners
+
+    @classmethod
+    def _discover_region(cls, test_id: str, region: str, oci_service: OciService) -> List["OciProvisioner"]:
+        provider = VirtualMachineProvider(get_oci_compartment_id(), region, "", oci_service)
+        found_azs = set()
+        for inst in provider.list_instances(test_id):
+            # NOTE: Extract AD number from "ewbj:US-ASHBURN-AD-2" -> "2"
+            if ad_name := inst.availability_domain:
+                found_azs.add(ad_name.split("-")[-1])
+        return [cls(test_id, region, az, oci_service) for az in found_azs]
 
     def get_or_create_instance(
         self, definition: InstanceDefinition, pricing_model: PricingModel = PricingModel.SPOT

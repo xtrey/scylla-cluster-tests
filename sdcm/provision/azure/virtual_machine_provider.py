@@ -11,30 +11,30 @@
 #
 # Copyright (c) 2022 ScyllaDB
 import base64
-import time
-from datetime import datetime, timezone
+import binascii
 import logging
 import os
+import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
-from typing import Dict, Optional, Any, List
-
-import binascii
-from azure.core.exceptions import ResourceNotFoundError, AzureError, ODataV4Error
-from azure.mgmt.compute.models import VirtualMachine, RunCommandInput
+from azure.core.exceptions import AzureError, ODataV4Error, ResourceNotFoundError
+from azure.mgmt.compute.models import RunCommandInput, VirtualMachine
 from invoke import Result
 
 from sdcm.provision.azure.kms_provider import AzureKmsProvider
 from sdcm.provision.provisioner import (
     InstanceDefinition,
+    OperationPreemptedError,
     PricingModel,
     ProvisionError,
-    OperationPreemptedError,
     StuckVMProvisioningError,
 )
 from sdcm.provision.user_data import UserDataBuilder
 from sdcm.sct_events.system import SpotTerminationEvent
 from sdcm.utils.azure_utils import AzureService
+from sdcm.utils.minicloud.endpoint import is_minicloud_active
 
 LOGGER = logging.getLogger(__name__)
 
@@ -268,7 +268,27 @@ class VirtualMachineProvider:
             )
             LOGGER.debug("VM %s instance state: %s", name, status_summary)
         if vm.provisioning_state == "Succeeded":
+            if is_minicloud_active():
+                return self._minicloud_power_state_gate(vm, name)
             return vm
+        return None
+
+    @staticmethod
+    def _minicloud_power_state_gate(vm: VirtualMachine, name: str) -> Optional[VirtualMachine]:
+        """Wait for the guest power state: minicloud reports 'Succeeded' before the guest runs.
+
+        Returns the VM once it is 'PowerState/running', None while it is still starting (or the
+        power state is not reported yet) and raises ProvisionError if the background launch failed.
+        """
+        statuses = (vm.instance_view.statuses if vm.instance_view else None) or []
+        power_state = next((status.code for status in statuses if (status.code or "").startswith("PowerState/")), None)
+        if power_state == "PowerState/running":
+            return vm
+        if power_state == "PowerState/deallocated":
+            raise ProvisionError(
+                f"minicloud could not launch VM {name} (PowerState/deallocated): "
+                "the background image download or QEMU launch failed, see minicloud.log"
+            )
         return None
 
     def list(self):
@@ -364,7 +384,8 @@ class VirtualMachineProvider:
     @staticmethod
     def _get_scylla_storage_profile(image_id: str, name: str, disk_size: Optional[int] = None) -> Dict[str, Any]:
         """Creates storage profile based on image_id. image_id may refer to scylla-crafted images
-        (starting with '/subscription') or to 'Urn' of image (see output of e.g. `az vm image list --output table`)"""
+        (starting with '/subscription') or to 'Urn' of image (see output of e.g. `az vm image list --output table`)
+        """
         storage_profile = {
             "storageProfile": {
                 "osDisk": {

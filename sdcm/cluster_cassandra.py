@@ -27,7 +27,7 @@ from sdcm import wait
 from sdcm.cassandra_exporter_setup import CassandraExporterSetup
 from sdcm.exceptions import KillNemesis, NodeNotReady
 from sdcm.node_exporter_setup import NodeExporterSetup
-from sdcm.remote.remote_file import remote_file, dict_to_yaml_file, yaml_file_to_dict
+from sdcm.remote.remote_file import dict_to_yaml_file, remote_file, yaml_file_to_dict
 from sdcm.test_config import TestConfig
 from sdcm.utils.common import raise_exception_in_thread
 from sdcm.utils.curl import curl_with_retry
@@ -153,7 +153,7 @@ class CassandraNodeMixin:
 
     @cached_property
     def cql_address(self):
-        return self.external_address if self.test_config.IP_SSH_CONNECTIONS == "public" else self.ip_address
+        return self.external_address if self.ip_ssh_connections == "public" else self.ip_address
 
     def wait_native_transport(self):
         """Cassandra has no Scylla REST API; check CQL port instead."""
@@ -315,6 +315,9 @@ class BaseCassandraCluster:
         pass
 
     def start_gcp_key_rotation_thread(self) -> None:
+        pass
+
+    def stop_kms_key_rotation_threads(self, timeout: float = 120) -> None:
         pass
 
     def wait_total_space_used_per_node(self, size=None, keyspace="keyspace1"):

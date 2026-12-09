@@ -14,91 +14,89 @@
 
 from __future__ import absolute_import, annotations
 
-import itertools
-import math
-import json
-import os
-import logging
-import random
-import socket
-import time
+import concurrent.futures
+import copy
+import ctypes
 import datetime
 import errno
-import threading
-import select
-import shutil
-import copy
-import string
-import warnings
-import re
-import uuid
-import zipfile
+import hashlib
 import io
-import tempfile
-import ctypes
+import itertools
+import json
+import logging
+import math
+import os
+import random
+import re
+import select
 import shlex
-from typing import Iterable, List, Optional, Dict, Union, Literal, Any, Type, Callable, TYPE_CHECKING
-from urllib.parse import urlparse, urljoin
-from unittest.mock import Mock
-from textwrap import dedent
+import shutil
+import socket
+import string
+import tempfile
+import threading
+import time
+import uuid
+import warnings
+import zipfile
+from collections import OrderedDict, defaultdict, namedtuple
 from contextlib import closing, contextmanager
 from functools import cached_property, lru_cache, singledispatch
-from collections import defaultdict, namedtuple
-import concurrent.futures
-import hashlib
 from pathlib import Path
-from collections import OrderedDict
+from textwrap import dedent
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Literal, Optional, Type, Union
+from unittest.mock import Mock
+from urllib.parse import urljoin, urlparse
 
-import requests
 import boto3
+import requests
 from botocore.config import Config
 from botocore.exceptions import ClientError
-from mypy_boto3_s3 import S3Client, S3ServiceResource
+from google.cloud.compute_v1 import Image as GceImage
+from google.cloud.compute_v1 import ListImagesRequest
+from google.cloud.compute_v1.types import Instance as GceInstance
+from google.cloud.compute_v1.types import Metadata as GceMetadata
+from google.cloud.storage import Blob as GceBlob
 from mypy_boto3_ec2 import EC2Client, EC2ServiceResource
 from mypy_boto3_ec2.service_resource import Image as EC2Image
-import docker
-from google.cloud.storage import Blob as GceBlob
-from google.cloud.compute_v1.types import Metadata as GceMetadata, Instance as GceInstance
-from google.cloud.compute_v1 import ListImagesRequest, Image as GceImage
+from mypy_boto3_s3 import S3Client, S3ServiceResource
 from packaging.version import Version
 from rich.console import Console
 from rich.table import Table
 
-from sdcm.provision.provisioner import VmArch
+import docker
+from sdcm import wait
+from sdcm.keystore import KeyStore
+from sdcm.remote import LocalCmdRunner, RemoteCmdRunnerBase
 from sdcm.sct_events import Severity
 from sdcm.sct_events.system import CpuNotHighEnoughEvent, SoftTimeoutEvent
 from sdcm.utils.argus import create_proxy_argus_s3_url
 from sdcm.utils.aws_utils import (
+    DEFAULT_AWS_REGION,
     AwsArchType,
     EksClusterForCleaner,
+    get_by_owner_ami,
     get_scylla_images_ec2_resource,
     get_ssm_ami,
-    get_by_owner_ami,
     vmarch_to_aws,
-    DEFAULT_AWS_REGION,
 )
-from sdcm.utils.parallel_object import ParallelObject
 from sdcm.utils.curl import curl_with_retry
 from sdcm.utils.decorators import retrying
-from sdcm import wait
-from sdcm.utils.ldap import DEFAULT_PWD_SUFFIX, SASLAUTHD_AUTHENTICATOR, LdapServerType
-from sdcm.keystore import KeyStore
 from sdcm.utils.gce_utils import (
     GkeCleaner,
     gce_public_addresses,
-    vmarch_to_gcp,
-)
-from sdcm.remote import LocalCmdRunner
-from sdcm.remote import RemoteCmdRunnerBase
-from sdcm.utils.gce_utils import (
-    get_gce_compute_instances_client,
-    get_gce_compute_images_client,
     get_gce_compute_addresses_client,
+    get_gce_compute_images_client,
+    get_gce_compute_instances_client,
     get_gce_compute_regions_client,
     get_gce_storage_client,
+    vmarch_to_gcp,
 )
+from sdcm.utils.ldap import DEFAULT_PWD_SUFFIX, SASLAUTHD_AUTHENTICATOR, LdapServerType
+from sdcm.utils.parallel_object import ParallelObject
 from sdcm.utils.scylla_sha import scylla_sha_from_version, scylla_version_matches_sha, sha_selector
 from sdcm.utils.version_utils import RC_VERSION_TAG_RE, parse_scylla_version_tag
+from sdcm.utils.vm_arch import VmArch
 
 if TYPE_CHECKING:
     from sdcm.cluster import BaseNode
@@ -107,11 +105,19 @@ LOGGER = logging.getLogger("utils")
 DOCKER_CGROUP_RE = re.compile("/docker/([0-9a-f]+)")
 SCYLLA_AMI_OWNER_ID_LIST = ["797456418907", "158855661827"]
 SCYLLA_GCE_IMAGES_PROJECT = "scylla-images"
+# arm64 images are published to their own family (scylla-machine-image#862)
+SCYLLA_GCE_ARM64_IMAGE_FAMILY = "scylla-arm64"
 CREATE_TABLE_REGEX = re.compile(
     r"CREATE\s+TABLE\s+(?P<keyspace>[^\s.]+)\.(?P<table>[^\s(]+)\s*\([^)]+\)(?P<options>[^;]*)"
 )
 
+# thousands of keyspace or table names overflow the ssh exec command line
+MAX_NAMES_IN_CMD = 100
+
 AWS_SCAN_FAIL_FAST_CONFIG = Config(connect_timeout=10, read_timeout=30, retries={"total_max_attempts": 1})
+# The account keeps these regions enabled, but their endpoints do not answer. AWS cannot restore
+# me-south-1 after physical damage to its facilities in 2026.
+AWS_UNAVAILABLE_REGIONS = ("me-south-1",)
 
 
 def run_per_region_ignore_failures(regions, scan_func, resource_name, timeout=100):
@@ -264,9 +270,7 @@ def get_sct_root_path() -> Path:
 
 
 def find_file_under_sct_dir(filename: str, sub_folder: str = None):
-    """
-    Find file under scylla_cluster_test where sub_folder is part of the file path (optional)
-    """
+    """Find file under scylla_cluster_test where sub_folder is part of the file path (optional)"""
     sct_path = Path(get_sct_root_path())
     profile_file_full_path = sct_path.rglob(filename)
     for profile_file_path in profile_file_full_path:
@@ -391,7 +395,6 @@ class S3Storage:
         Raises:
             RuntimeError: If the file download fails after retries
         """
-
         if not self.s3_host_name_regex.match(link):
             # get the actual s3 link from Argus first
             # we pick unknown, since we always want to reach here via cloudflare
@@ -561,7 +564,11 @@ def all_aws_regions(cached=False):
         ]
     else:
         client: EC2Client = boto3.client("ec2", region_name=DEFAULT_AWS_REGION)
-        return [region["RegionName"] for region in client.describe_regions()["Regions"]]
+        return [
+            region["RegionName"]
+            for region in client.describe_regions()["Regions"]
+            if region["RegionName"] not in AWS_UNAVAILABLE_REGIONS
+        ]
 
 
 def docker_current_container_id() -> Optional[str]:
@@ -648,6 +655,9 @@ PENDING_INSTANCES_POLL_INTERVAL = 15
 # images downloaded alongside it (SCT-1145). Generous on purpose: a bigger image, or more of them
 # cold at once, stretches it further.
 MINICLOUD_PENDING_INSTANCES_TIMEOUT = 45 * 60
+# How long list_instances_aws waits for all regions. A region call that runs longer keeps its
+# worker thread alive, and the interpreter waits for that thread at exit.
+AWS_LIST_INSTANCES_TIMEOUT = 100
 
 
 def list_instances_aws(
@@ -660,7 +670,7 @@ def list_instances_aws(
     pending_timeout=PENDING_INSTANCES_TIMEOUT,
 ):
     """
-    list all instances with specific tags AWS
+    List all instances with specific tags AWS
 
     :param tags_dict: key-value pairs used for filtering
     :param region_name: name of the region to list
@@ -679,7 +689,7 @@ def list_instances_aws(
         if verbose:
             LOGGER.info('Going to list aws region "%s"', region)
         time.sleep(random.random())
-        client: EC2Client = boto3.client("ec2", region_name=region)
+        client: EC2Client = boto3.client("ec2", region_name=region, config=AWS_SCAN_FAIL_FAST_CONFIG)
         custom_filter = []
         if tags_dict:
             custom_filter = [
@@ -694,7 +704,9 @@ def list_instances_aws(
         if verbose:
             LOGGER.info("%s: done [%s/%s]", region, len(list(instances.keys())), len(aws_regions))
 
-    ParallelObject(aws_regions, timeout=100, num_workers=len(aws_regions)).run(get_instances, ignore_exceptions=True)
+    ParallelObject(aws_regions, timeout=AWS_LIST_INSTANCES_TIMEOUT, num_workers=len(aws_regions)).run(
+        get_instances, ignore_exceptions=True
+    )
 
     for curr_region_name, per_region_instances in instances.items():
         if running:
@@ -759,7 +771,7 @@ def list_instances_aws(
 
 def list_elastic_ips_aws(tags_dict=None, region_name=None, group_as_region=False, verbose=False):
     """
-    list all elastic ips with specific tags AWS
+    List all elastic ips with specific tags AWS
 
     :param tags_dict: key-value pairs used for filtering
     :param region_name: name of the region to list
@@ -801,7 +813,7 @@ def list_elastic_ips_aws(tags_dict=None, region_name=None, group_as_region=False
 
 def list_test_security_groups(tags_dict=None, region_name=None, group_as_region=False, verbose=False):
     """
-    list all security groups with specific tags AWS
+    List all security groups with specific tags AWS
 
     :param tags_dict: key-value pairs used for filtering
     :param region_name: name of the region to list
@@ -844,7 +856,7 @@ def list_test_security_groups(tags_dict=None, region_name=None, group_as_region=
 
 def list_load_balancers_aws(tags_dict=None, regions=None, group_as_region=False, verbose=False):
     """
-    list all load balancers with specific tags AWS
+    List all load balancers with specific tags AWS
 
     :param tags_dict: key-value pairs used for filtering
     :param regions: list of the AWS regions to consider
@@ -888,7 +900,7 @@ def list_load_balancers_aws(tags_dict=None, regions=None, group_as_region=False,
 
 def list_cloudformation_stacks_aws(tags_dict=None, regions=None, group_as_region=False, verbose=False):
     """
-    list all cloudformation stacks with specific tags AWS
+    List all cloudformation stacks with specific tags AWS
 
     :param tags_dict: key-value pairs used for filtering
     :param regions: list of the AWS regions to consider
@@ -1037,8 +1049,6 @@ def list_instances_gce(
 
     if running:
         instances = [i for i in instances if i.status == "RUNNING"]
-    else:
-        instances = [i for i in instances if not i.status != "RUNNING"]
     if verbose:
         LOGGER.info("Done. Found total of %s instances.", len(instances))
     return instances
@@ -1141,7 +1151,6 @@ def _get_ami_versions(
     version_processor_fn: Callable | None = None,
 ) -> list[EC2Image]:
     """Get AMI versions with configurable filters."""
-
     version_filter = "*"
 
     if version and version != "all":
@@ -1252,7 +1261,9 @@ def build_gce_image_filter(version: str = None, arch: VmArch = None) -> str:
     # 2026.4.0~dev-0.20260804.9a3aba9e452a or 2026.3.0.rc1.0.20260730.726f67a532e2)
     exact_build_label = gce_image_version_label(version) if version and version != "all" else ""
 
-    filters = "(family eq 'scylla(-enterprise)?')"
+    filters = (
+        f"(family eq '{SCYLLA_GCE_ARM64_IMAGE_FAMILY}')" if arch is VmArch.ARM else "(family eq 'scylla(-enterprise)?')"
+    )
     if not exact_build_label:
         # Released images only. Nightly/dev builds are labeled `environment=daily` and freshly
         # built release candidates `environment=candidate`, so this filter must not be applied
@@ -1271,9 +1282,6 @@ def build_gce_image_filter(version: str = None, arch: VmArch = None) -> str:
                 filters += "')"
 
     if arch:
-        if arch != VmArch.X86:
-            #  TODO: align branch and version fields once scylla-pkg#2995 is resolved
-            LOGGER.warning("--arch option not implemented currently for GCE machine images.")
         filters += f" (architecture eq {vmarch_to_gcp(arch)})"
 
     return filters
@@ -1296,10 +1304,7 @@ ScyllaProduct = Literal["scylla", "scylla-enterprise"]
 
 
 def get_latest_scylla_ami_release(region: str = "eu-west-1", product: ScyllaProduct = "scylla") -> str:
-    """
-    Get the latest release, base on the formal AMIs published
-    """
-
+    """Get the latest release, base on the formal AMIs published"""
     if product == "scylla-enterprise":
         filter_regex = re.compile(r"(rc|dev)", flags=re.IGNORECASE)
         version_regex = re.compile(r"enterprise\s*(\d*\.\d*\.\d*)", flags=re.IGNORECASE)
@@ -1316,10 +1321,7 @@ def get_latest_scylla_ami_release(region: str = "eu-west-1", product: ScyllaProd
 
 @lru_cache
 def get_latest_scylla_release(product: Literal["scylla", "scylla-enterprise"], verify: bool = True) -> str:
-    """
-    get latest advertised scylla version from the same service scylla_setup is getting it
-    """
-
+    """Get latest advertised scylla version from the same service scylla_setup is getting it"""
     product = product.lstrip("scylla-")
     url = "https://repositories.scylladb.com/scylla/check_version?system={}"
     version = requests.get(url.format(product), verify=verify).json()
@@ -1574,7 +1576,7 @@ def convert_name_to_ami_if_needed(
     region_names: list[str],
 ) -> str:
     """
-    convert image name in ami_id param to ami_ids
+    Convert image name in ami_id param to ami_ids
     Firstly trying to find name in 'tag:Name' - for ScyllaDB images case
     then in 'name' - for ScyllaDB images case for public images like Ubuntu
 
@@ -1660,6 +1662,11 @@ def find_equivalent_ami(
         try:
             ami = ec2_resource.Image(ami_id)
             ami.load()
+            # DescribeImages returns an empty list (not an error) for an AMI that is deregistered
+            # or not visible to this account, and boto3 leaves meta.data as None in that case
+            if ami.meta.data is None:
+                LOGGER.debug("AMI %s not found in region %s with current credentials", ami_id, source_region)
+                continue
             # First successful load sets the source_ami and architecture
             if source_ami is None:
                 source_ami = ami
@@ -1689,8 +1696,11 @@ def find_equivalent_ami(
     else:
         search_regions = target_regions
 
-    # Use all tags from the source AMI for matching, except "Name" and "arch"
-    matching_tags = [(key, value) for key, value in source_tags.items() if key not in ("Name", "arch")]
+    # Use all tags from the source AMI for matching, except the ones that differ between the per-arch
+    # images of the same build: "Name", "arch" and "creation_timestamp" (stamped per image, often 1s apart)
+    matching_tags = [
+        (key, value) for key, value in source_tags.items() if key not in ("Name", "arch", "creation_timestamp")
+    ]
 
     if not matching_tags:
         LOGGER.warning("Source AMI %s has no tags to match after filtering", ami_id)
@@ -1832,7 +1842,8 @@ def get_branched_gce_images(
     #   RE2 syntax: https://github.com/google/re2/blob/master/doc/syntax.txt
     # or you can see brief explanation here:
     #   https://github.com/apache/libcloud/blob/trunk/libcloud/compute/drivers/gce.py#L274
-    filters = f"(family eq scylla)(labels.branch eq {branch})(name ne debug-.*)"
+    family = SCYLLA_GCE_ARM64_IMAGE_FAMILY if arch is VmArch.ARM else "scylla"
+    filters = f"(family eq {family})(labels.branch eq {branch})(name ne debug-.*)"
 
     if arch:
         filters += f" (architecture eq {vmarch_to_gcp(arch)})"
@@ -1928,6 +1939,7 @@ def get_ami_tags(ami_id, region_name):
 def get_db_tables(keyspace_name, node, with_compact_storage=None):
     """
     Return tables from keyspace based on their compact storage feature.
+
     Arguments:
         keyspace_name -- Keyspace name
         node -- Node to run CQL queries
@@ -2031,7 +2043,6 @@ def s3_download_dir(bucket, path, target):
     :param path: The S3 directory to download.
     :param target: the local directory to download the files to.
     """
-
     client: S3Client = boto3.client("s3", region_name=DEFAULT_AWS_REGION)
 
     # Handle missing / at end of prefix
@@ -2061,7 +2072,6 @@ def gce_download_dir(bucket, path, target):
     :param path: The google storage directory to download.
     :param target: the local directory to download the files to.
     """
-
     storage_client, _ = get_gce_storage_client()
 
     if not path.endswith("/"):
@@ -2084,7 +2094,7 @@ def gce_download_dir(bucket, path, target):
 
 def download_dir_from_cloud(url, dst_dir=None, skip_if_dst_dir_exists=True):
     """
-    download a directory from AWS S3 or from google storage
+    Download a directory from AWS S3 or from google storage
 
     :param url: a url that starts with `s3://` or `gs://`
     :param dst_dir: destination directory to download the content to
@@ -2385,9 +2395,7 @@ def get_testrun_status(test_id=None, logdir=None, only_critical=False):
 
 
 def download_encrypt_keys():
-    """
-    Download certificate files of encryption at-rest from S3 KeyStore
-    """
+    """Download certificate files of encryption at-rest from S3 KeyStore"""
     ks = KeyStore()
     for pem_file in ["CA.pem", "SCYLLADB.pem", "hytrust-kmip-cacert.pem", "hytrust-kmip-scylla.pem"]:
         if not os.path.exists("./data_dir/encrypt_conf/%s" % pem_file):
@@ -2395,7 +2403,7 @@ def download_encrypt_keys():
 
 
 def normalize_ipv6_url(ip_address):
-    """adds square brackets on the IPv6 address in the URL"""
+    """Adds square brackets on the IPv6 address in the URL"""
     if ":" in ip_address:  # IPv6
         return "[%s]" % ip_address
     return ip_address
@@ -2535,9 +2543,7 @@ class PageFetcher:
         return len(self.pages)
 
     def num_results(self, page_num):
-        """
-        Returns the number of results found at page_num
-        """
+        """Returns the number of results found at page_num"""
         return len(self.pages[page_num - 1].data)
 
     def num_results_all(self):
@@ -2565,9 +2571,7 @@ class PageFetcher:
 
     @property  # make property to match python driver api
     def has_more_pages(self):
-        """
-        Returns bool indicating if there are any pages not retrieved.
-        """
+        """Returns bool indicating if there are any pages not retrieved."""
         return self.future.has_more_pages
 
 
@@ -2608,7 +2612,7 @@ def clean_enospc_on_node(target_node, sleep_time):
 
 def parse_nodetool_listsnapshots(listsnapshots_output: str) -> defaultdict:
     """
-    listsnapshots output:
+    Listsnapshots output:
 
         Snapshot Details:
         Snapshot name Keyspace name Column family name True size Size on disk
@@ -2626,6 +2630,51 @@ def parse_nodetool_listsnapshots(listsnapshots_output: str) -> defaultdict:
             line_splitted = line.split()
             snapshots_content[line_splitted[0]].append(SnapshotDetails(line_splitted[1], line_splitted[2]))
     return snapshots_content
+
+
+def clear_snapshots(
+    nodes: list["BaseNode"],
+    tag_prefix: str = "",
+    keyspace: str | None = None,
+    table: str | None = None,
+    tag_suffix: str = "",
+) -> None:
+    """
+    Clear snapshots on `nodes` matching all given filters; with none, clear all.
+
+    Best effort: a node failing is logged, not raised, so a cleanup never replaces the outcome of its caller.
+
+    - `tag_prefix`: start of the tag; a full tag clears just that snapshot
+    - `keyspace`: only snapshots of it, cleared only from it
+    - `table`: only tags holding it; the tag is cleared whole, not just from this table
+    - `tag_suffix`: end of the tag
+
+    Snapshots Scylla takes by itself are tagged by each node with its own `<ms>` timestamp, hence a prefix:
+        clear_snapshots(nodes)  # all
+        clear_snapshots(nodes, "1793005180517")  # one tag, e.g. from `nodetool snapshot`
+        clear_snapshots(nodes, "pre-drop-", "ks", "tbl_view")  # DROP TABLE / MATERIALIZED VIEW (auto_snapshot)
+        clear_snapshots(nodes, "pre-drop-", "ks", "idx_index")  # DROP INDEX idx (auto_snapshot)
+        clear_snapshots(nodes, "pre-scrub-", "ks", "tbl")  # scrub, any mode including validate
+        clear_snapshots(nodes, keyspace="ks", table="tbl", tag_suffix="-tbl")  # TRUNCATE (auto_snapshot), tag `<ms>-tbl`
+    """
+
+    def clear(node: "BaseNode") -> None:
+        snapshots = parse_nodetool_listsnapshots(node.run_nodetool("listsnapshots").stdout)
+        cleared = False
+        for tag, tables in snapshots.items():
+            if (
+                tag.startswith(tag_prefix)
+                and tag.endswith(tag_suffix)
+                and any(keyspace in (None, t.keyspace_name) and table in (None, t.table_name) for t in tables)
+            ):
+                node.run_nodetool("clearsnapshot", args=f"-t {tag} {keyspace or ''}".rstrip())
+                cleared = True
+        if cleared:
+            node.run_nodetool("listsnapshots")  # output is logged, showing what is left
+
+    for result in ParallelObject(objects=nodes, timeout=1200).run(clear, ignore_exceptions=True):
+        if result.exc:
+            LOGGER.warning("Failed to clear snapshots on %s: %s", result.obj.name, result.exc)
 
 
 def convert_metric_to_ms(metric: str) -> float:
@@ -2736,9 +2785,7 @@ def shorten_cluster_name(name: str, max_string_len: int):
 
 
 def download_from_github(repo: str, tag: str, dst_dir: str):
-    """
-    Downloads files from github via http to the dst_dir directory
-    """
+    """Downloads files from github via http to the dst_dir directory"""
     url = f"https://github.com/{repo}/archive/{tag}.zip"
     resp = requests.get(url, allow_redirects=True)
     if not resp.ok:
@@ -2790,9 +2837,7 @@ def walk_thru_data(data, path: str, separator: str = "/") -> Any:
 
 
 def update_authenticator(nodes, authenticator="AllowAllAuthenticator", restart=True):
-    """
-    Update the authenticator of nodes, restart the nodes to make the change effective
-    """
+    """Update the authenticator of nodes, restart the nodes to make the change effective"""
     for node in nodes:
         with node.remote_scylla_yaml() as scylla_yml:
             scylla_yml.authenticator = authenticator
@@ -2806,9 +2851,7 @@ def update_authenticator(nodes, authenticator="AllowAllAuthenticator", restart=T
 
 
 def prepare_and_start_saslauthd_service(node):
-    """
-    Install and setup saslauthd service.
-    """
+    """Install and setup saslauthd service."""
     if node.distro.is_rhel_like:
         setup_script = dedent("""
             sudo yum install -y cyrus-sasl
@@ -2977,7 +3020,7 @@ def raise_exception_in_thread(thread: threading.Thread, exception_type: Type[Bas
 
 def list_placement_groups_aws(tags_dict=None, region_name=None, available=False, group_as_region=False, verbose=False):
     """
-    list all placement groups with specific tags AWS
+    List all placement groups with specific tags AWS
 
     :param tags_dict: key-value pairs used for filtering
     :param region_name: name of the region to list
@@ -3145,7 +3188,8 @@ def download_and_unpack_logs(test_id: str, log_type: str, download_to: str = Non
         raise ValueError("%s not found in argus logs", log_type)
 
     LOGGER.debug("Unpacking loader logs...")
-    from sdcm.monitorstack.restore import extract_file_from_tar_archive  # noqa: PLC0415 - circular: restore.py imports from utils.common
+    # Circular import: restore.py imports from utils.common.
+    from sdcm.monitorstack.restore import extract_file_from_tar_archive  # noqa: PLC0415
 
     hdr_folder = extract_file_from_tar_archive(pattern=log_type, archive=logs_file, extract_dir=tmp_dir)
     LOGGER.debug("%s logs unpacked to %s", log_type, hdr_folder[test_id])

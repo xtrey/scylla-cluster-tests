@@ -16,42 +16,45 @@
 import logging
 import time
 from datetime import datetime, timezone
-from typing import List, Dict, Optional
+from typing import Dict, List, NoReturn, Optional
 
 import google.api_core.exceptions
+from google.api_core.extended_operation import ExtendedOperation
 from google.cloud import compute_v1
 
+from sdcm.provision.gce.capacity_errors import is_config_error, is_preemption_error, is_zero_quota_error
+from sdcm.provision.gce.constants import (
+    DISK_TYPE_HYPERDISK_BALANCED,
+    DISK_TYPE_LOCAL_SSD,
+    DISK_TYPE_PD_STANDARD,
+    GCE_MAX_NETWORK_INTERFACES,
+    GCE_MIN_NETWORK_INTERFACES,
+    GCE_SUPPORTED_NETWORK_INTERFACES,
+    HYPERDISK_ONLY_FAMILIES,
+)
+from sdcm.provision.gce.disk_provider import DiskProvider
+from sdcm.provision.gce.network_provider import NetworkProvider
+from sdcm.provision.gce.utils import normalize_instance_name, tags_to_gce_labels
 from sdcm.provision.provisioner import (
     InstanceConfigurationError,
     InstanceDefinition,
+    InstanceNameTakenError,
     OperationPreemptedError,
     PricingModel,
     ProvisionError,
     ProvisionUnrecoverableError,
+    ZeroQuotaError,
     ZoneResourcesExhaustedError,
 )
-from sdcm.provision.gce.capacity_errors import is_config_error, is_preemption_error
-from sdcm.provision.gce.disk_provider import DiskProvider
-from sdcm.provision.gce.network_provider import NetworkProvider
-from sdcm.provision.gce.constants import (
-    DISK_TYPE_HYPERDISK_BALANCED,
-    DISK_TYPE_PD_STANDARD,
-    DISK_TYPE_LOCAL_SSD,
-    BUNDLED_LOCAL_SSD_FAMILIES,
-    HYPERDISK_ONLY_FAMILIES,
-    GCE_MAX_NETWORK_INTERFACES,
-    GCE_MIN_NETWORK_INTERFACES,
-    GCE_SUPPORTED_NETWORK_INTERFACES,
-)
-from sdcm.provision.gce.utils import tags_to_gce_labels, normalize_instance_name
+from sdcm.utils.decorators import retrying
+from sdcm.utils.gce_machine_types import bundles_local_ssds, is_bundled_local_ssd_family
 from sdcm.utils.gce_utils import (
+    gce_set_labels,
     get_gce_compute_instances_client,
     get_gce_compute_machine_types_client,
-    wait_for_extended_operation,
-    gce_set_labels,
     get_gce_service_accounts,
+    wait_for_extended_operation,
 )
-from sdcm.utils.decorators import retrying
 
 LOGGER = logging.getLogger(__name__)
 
@@ -67,6 +70,13 @@ INSTANCE_RUNNING_TIMEOUT = 20 * 60
 INSTANCE_RUNNING_POLL_INTERVAL = 10
 # What a spot VM preempted while booting shows instead of RUNNING.
 SPOT_PREEMPTED_STATUSES = frozenset({"STOPPING", "TERMINATED"})
+# An insert normally completes in well under a minute, but under capacity pressure GCE has been seen to
+# run past the generic 5 minute operation timeout - and the insert keeps running after its waiter gives up.
+INSTANCE_CREATION_TIMEOUT = 900
+# How often, and for how long (~5 minutes), to keep trying to delete the VM of an insert that timed out:
+# while the insert is still running, GCE refuses the delete or has no instance to delete yet.
+ABANDONED_INSTANCE_DELETE_ATTEMPTS = 20
+ABANDONED_INSTANCE_DELETE_INTERVAL = 15
 
 
 def _is_zone_exhausted(error: BaseException) -> bool:
@@ -81,6 +91,19 @@ def _is_zone_exhausted(error: BaseException) -> bool:
     if is_config_error(error):
         return False
     return ZONE_EXHAUSTED_MARKER in str(error)
+
+
+def _zero_quota_message(what: str, error: BaseException) -> str:
+    """Message of the ZeroQuotaError raised, instead of a retry, on a quota whose limit is 0.
+
+    Retrying such a request 15 minutes apart can never succeed; it only holds the run until its
+    stage timeout aborts it, with the cause buried in retry warnings (SCT-1550). Region fallback,
+    when enabled, moves the cluster to another region on this error instead.
+    """
+    return (
+        f"Failed to create {what}: the GCE quota limit is 0 in this region for the project; "
+        f"request quota or run in a region that has it: {error}"
+    )
 
 
 def max_network_interfaces(vcpu_count: int) -> int:
@@ -127,7 +150,7 @@ def resolve_root_disk_type(instance_type: str, configured: str | None) -> str:
 def build_scheduling(instance_type: str, pricing_model: PricingModel) -> compute_v1.Scheduling:
     """Build the scheduling policy for `instance_type` at `pricing_model`.
 
-    A bundled-local-SSD family (z3) has no spot form at all: GCE rejects the insert outright with
+    A bundled-local-SSD family (z3, z4d) has no spot form at all: GCE rejects the insert outright with
     "OnHostMaintenance must be set to MIGRATE for machine type - z3-highmem-8-highlssd", and a spot
     VM cannot live-migrate, so TERMINATE is the only value it can carry. Those machine types are
     therefore requested on-demand, as the legacy `sdcm.utils.gce_utils` path already does.
@@ -137,8 +160,7 @@ def build_scheduling(instance_type: str, pricing_model: PricingModel) -> compute
     on-demand VM while the test believed it was running on spot.
     """
     scheduling = compute_v1.Scheduling()
-    family = instance_type.split("-", maxsplit=1)[0]
-    if family in BUNDLED_LOCAL_SSD_FAMILIES:
+    if is_bundled_local_ssd_family(instance_type):
         if pricing_model.is_spot():
             LOGGER.warning(
                 "Machine type %s requires on_host_maintenance=MIGRATE, which a spot VM cannot have; "
@@ -243,10 +265,16 @@ class VirtualMachineProvider:
                 )
                 pending_instance_creations.append((definition, operation, normalized_name, user_data, startup_script))
             except google.api_core.exceptions.GoogleAPIError as err:
+                # Both errors abort the batch: wait out the inserts already sent, so a VM they bring
+                # up is cached or deleted instead of left running until the teardown sweep.
                 if is_config_error(err):
+                    self._drain_pending_creations(pending_instance_creations, pricing_model)
                     raise InstanceConfigurationError(
                         f"Failed to create instance {normalized_name} due to configuration error: {err}"
                     ) from err
+                if is_zero_quota_error(err):
+                    self._drain_pending_creations(pending_instance_creations, pricing_model)
+                    raise ZeroQuotaError(_zero_quota_message(f"instance {normalized_name}", err)) from err
                 if pricing_model.is_spot() and is_preemption_error(err):
                     LOGGER.warning("Spot VM %s was preempted during the insert request: %s", normalized_name, err)
                     self._drain_pending_creations(pending_instance_creations, pricing_model)
@@ -259,6 +287,7 @@ class VirtualMachineProvider:
                         self.zone,
                         normalized_name,
                     )
+                    self._drain_pending_creations(pending_instance_creations, pricing_model)
                     raise ZoneResourcesExhaustedError(f"Zone {self.zone} resource pool exhausted: {err}") from err
                 LOGGER.error("Error when sending create vm request for instance %s: %s", normalized_name, str(err))
                 error_to_raise = err
@@ -272,14 +301,12 @@ class VirtualMachineProvider:
                     definition, operation, normalized_name, pricing_model, user_data, startup_script
                 )
                 instances.append(instance)
-            except OperationPreemptedError, ProvisionError:
-                # ProvisionError: the VM was created but never reached RUNNING (see _wait_until_running).
+            except OperationPreemptedError, ProvisionError, ProvisionUnrecoverableError:
+                # ProvisionError: the insert timed out, or the VM it created never reached RUNNING.
+                # ProvisionUnrecoverableError (zone exhaustion): the zone fallback deletes this zone's
+                # VMs and recreates the same names elsewhere. A delete issued while an insert is still
+                # running queues behind it and can outlive its 5 minute wait, leaving the name taken.
                 self._drain_pending_creations(pending_instance_creations, pricing_model)
-                raise
-            except ProvisionUnrecoverableError:
-                # Zone exhaustion and configuration errors are unrecoverable; let them propagate
-                # immediately. Successfully-created instances remain in self._cache so callers
-                # can clean them up before retrying in a different zone.
                 raise
             except google.api_core.exceptions.GoogleAPIError as err:
                 LOGGER.error("Error when waiting for instance %s: %s", normalized_name, str(err))
@@ -298,6 +325,11 @@ class VirtualMachineProvider:
                 raise ZoneResourcesExhaustedError(
                     f"Zone {self.zone} resource pool exhausted: {error_to_raise}"
                 ) from error_to_raise
+            if isinstance(error_to_raise, google.api_core.exceptions.Conflict):
+                raise InstanceNameTakenError(
+                    f"Failed to create instances, a VM left over from an earlier attempt holds the name: "
+                    f"{error_to_raise}"
+                ) from error_to_raise
             raise ProvisionError(f"Failed to create instances: {error_to_raise}") from error_to_raise
         return instances
 
@@ -313,9 +345,10 @@ class VirtualMachineProvider:
         while pending_instance_creations:
             definition, operation, normalized_name, _, _ = pending_instance_creations.pop(0)
             try:
-                wait_for_extended_operation(operation, f"instance creation for {normalized_name}")
+                wait_for_extended_operation(
+                    operation, f"instance creation for {normalized_name}", timeout=INSTANCE_CREATION_TIMEOUT
+                )
                 instance = self._wait_until_running(normalized_name, pricing_model)
-                self._set_instance_labels(instance, definition.tags, normalized_name)
                 self._cache[normalized_name] = instance
                 LOGGER.info("Instance %s finished creating after the abort; keeping it for the retry", normalized_name)
             except (ProvisionError, OperationPreemptedError) as error:
@@ -323,7 +356,57 @@ class VirtualMachineProvider:
                 LOGGER.warning("Instance %s did not start after the abort: %s", normalized_name, error)
             except Exception as error:  # noqa: BLE001 - the wait also raises TimeoutError/RuntimeError
                 LOGGER.warning("Instance %s did not finish creating after the abort: %s", normalized_name, error)
-                self.delete(normalized_name, wait=True)  # logs its own failures, never raises
+                self._release_instance_name(normalized_name, operation)
+
+    def _abandon_timed_out_creation(
+        self, name: str, insert_operation: ExtendedOperation, error: TimeoutError
+    ) -> NoReturn:
+        """Give up on an insert that outlived its waiter, and free the name it holds.
+
+        The timeout only stops the waiting: GCE carries on with the insert, and the VM it produces is
+        then neither cached nor deletable by anyone, while every later insert of the same name fails
+        with `AlreadyExists`. Raises ProvisionError, which `provision_with_retry` retries.
+        """
+        LOGGER.error(
+            "Instance %s was not created within %ss; deleting it so its name can be reused",
+            name,
+            INSTANCE_CREATION_TIMEOUT,
+        )
+        self._release_instance_name(name, insert_operation)
+        raise ProvisionError(f"Instance {name} was not created within {INSTANCE_CREATION_TIMEOUT}s: {error}") from error
+
+    def _release_instance_name(self, name: str, insert_operation: ExtendedOperation) -> None:
+        """Delete an instance whose creation was abandoned, so a later insert of its name can succeed.
+
+        Never raises: it runs while another error is on its way to the caller.
+        """
+        try:
+            self._delete_abandoned_instance(name, insert_operation)
+        except Exception as error:  # noqa: BLE001
+            LOGGER.error("Failed to delete instance %s, its name stays taken: %s", name, error)
+
+    @retrying(
+        n=ABANDONED_INSTANCE_DELETE_ATTEMPTS,
+        sleep_time=ABANDONED_INSTANCE_DELETE_INTERVAL,
+        # Not TimeoutError: a delete that GCE accepted but did not finish in time is not sped up by another one.
+        allowed_exceptions=(google.api_core.exceptions.GoogleAPIError,),
+        message="Retrying to delete an abandoned GCE instance...",
+    )
+    def _delete_abandoned_instance(self, name: str, insert_operation: ExtendedOperation) -> None:
+        # Unlike `delete`, this retries: the insert may still be in progress, and GCE can refuse to
+        # delete an instance until the operation already running on it is over.
+        try:
+            operation = self._instances_client.delete(project=self.project_id, zone=self.zone, instance=name)
+        except google.api_core.exceptions.NotFound:
+            # A pending insert has not created the instance resource yet, but it still can.
+            if not insert_operation.done():
+                LOGGER.info("Instance %s does not exist yet, but its insert is still running", name)
+                raise
+            LOGGER.info("Instance %s does not exist, its name is free", name)
+            return
+        wait_for_extended_operation(operation, f"deletion of abandoned instance {name}")
+        self._cache.pop(name, None)
+        LOGGER.info("Abandoned instance %s deleted", name)
 
     def _wait_for_instance_creation(
         self,
@@ -337,16 +420,19 @@ class VirtualMachineProvider:
         """Wait for instance creation operation to complete and finalize setup.
 
         Handles waiting for the GCE operation, retrieves the instance,
-        sets labels, and caches the result. If the operation fails,
+        and caches the result. If the operation fails,
         attempts cleanup and retries using _create_instance_with_retry.
         """
         try:
-            wait_for_extended_operation(operation, f"instance creation for {normalized_name}")
+            wait_for_extended_operation(
+                operation, f"instance creation for {normalized_name}", timeout=INSTANCE_CREATION_TIMEOUT
+            )
             instance = self._wait_until_running(normalized_name, pricing_model)
-            self._set_instance_labels(instance, definition.tags, normalized_name)
             LOGGER.info("Instance %s created successfully", normalized_name)
             self._cache[normalized_name] = instance
             return instance
+        except TimeoutError as timeout_error:
+            self._abandon_timed_out_creation(normalized_name, operation, timeout_error)
         except google.api_core.exceptions.GoogleAPIError as gce_error:
             # Config first, then capacity: a config error carries the capacity code too, so the order
             # matches the other two classification sites even though _is_zone_exhausted vetoes it.
@@ -360,6 +446,12 @@ class VirtualMachineProvider:
                 raise InstanceConfigurationError(
                     f"Failed to create instance {normalized_name} due to configuration error: {gce_error}"
                 ) from gce_error
+            if is_zero_quota_error(gce_error):
+                LOGGER.error(
+                    "Instance %s creation failed on a zero quota (not retryable): %s", normalized_name, gce_error
+                )
+                self._cleanup_failed_instance(normalized_name, gce_error)
+                raise ZeroQuotaError(_zero_quota_message(f"instance {normalized_name}", gce_error)) from gce_error
             if pricing_model.is_spot() and is_preemption_error(gce_error):
                 # Retrying spot here would re-issue the same request three times, 15 minutes apart,
                 # while the caller already holds a cheaper answer: re-provision at on-demand pricing.
@@ -440,12 +532,15 @@ class VirtualMachineProvider:
             operation = self._build_and_insert_instance(
                 definition, pricing_model, user_data, startup_script, normalized_name
             )
-            wait_for_extended_operation(operation, f"instance creation for {normalized_name}")
+            wait_for_extended_operation(
+                operation, f"instance creation for {normalized_name}", timeout=INSTANCE_CREATION_TIMEOUT
+            )
             instance = self._wait_until_running(normalized_name, pricing_model)
-            self._set_instance_labels(instance, definition.tags, normalized_name)
             LOGGER.info("Instance %s created successfully on retry", normalized_name)
             self._cache[normalized_name] = instance
             return instance
+        except TimeoutError as timeout_error:
+            self._abandon_timed_out_creation(normalized_name, operation, timeout_error)
         except google.api_core.exceptions.GoogleAPIError as gce_error:
             LOGGER.warning("Instance %s creation failed: %s", normalized_name, gce_error)
             self._cleanup_failed_instance(normalized_name, gce_error)
@@ -453,6 +548,8 @@ class VirtualMachineProvider:
                 raise InstanceConfigurationError(
                     f"Failed to create instance {normalized_name} due to configuration error: {gce_error}"
                 ) from gce_error
+            if is_zero_quota_error(gce_error):
+                raise ZeroQuotaError(_zero_quota_message(f"instance {normalized_name}", gce_error)) from gce_error
             if pricing_model.is_spot() and is_preemption_error(gce_error):
                 raise OperationPreemptedError(
                     f"Spot instance {normalized_name} preempted during provisioning: {gce_error}"
@@ -473,12 +570,11 @@ class VirtualMachineProvider:
     ):
         """Build instance configuration and initiate creation (non-blocking)."""
         # Disk configuration based on machine type
-        family = definition.type.split("-", maxsplit=1)[0]
-        has_bundled_local_ssds = family in BUNDLED_LOCAL_SSD_FAMILIES
+        bundled_local_ssds = bundles_local_ssds(definition.type)
         root_disk_type = resolve_root_disk_type(definition.type, definition.root_disk_type)
         data_disks = (
             [d for d in (definition.data_disks or []) if d.type != DISK_TYPE_LOCAL_SSD]
-            if has_bundled_local_ssds
+            if bundled_local_ssds
             else definition.data_disks
         )
 
@@ -507,6 +603,7 @@ class VirtualMachineProvider:
             machine_type=f"zones/{self.zone}/machineTypes/{definition.type}",
             disks=disks,
             network_interfaces=self._build_network_interfaces(definition),
+            labels=tags_to_gce_labels(definition.tags),
         )
         instance.metadata = compute_v1.Metadata()
         for k, v in metadata.items():
@@ -514,7 +611,7 @@ class VirtualMachineProvider:
 
         # Scheduling
         instance.scheduling = build_scheduling(definition.type, pricing_model)
-        if has_bundled_local_ssds:
+        if bundled_local_ssds:
             # The local SSDs come with the machine type, so the explicitly requested ones are dropped.
             instance.disks = [d for d in disks if "-data-local-ssd-" not in d.device_name]
 
@@ -590,21 +687,6 @@ class VirtualMachineProvider:
                 f"{allowed} network interfaces, but {count} were requested. Reduce the number of distinct "
                 f"'nic' values in 'scylla_network_config' or pick a machine type with more vCPUs."
             )
-
-    def _set_instance_labels(self, instance: compute_v1.Instance, tags: Dict[str, str], name: str) -> None:
-        """Set labels on instance."""
-        labels = tags_to_gce_labels(tags)
-        if labels:
-            try:
-                gce_set_labels(
-                    instances_client=self._instances_client,
-                    instance=instance,
-                    new_labels=labels,
-                    project=self.project_id,
-                    zone=self.zone,
-                )
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.warning("Failed to set labels on instance %s: %s", name, exc)
 
     def _cleanup_failed_instance(self, name: str, error: BaseException) -> None:
         """Cleanup instance that failed due to preemption or quota.

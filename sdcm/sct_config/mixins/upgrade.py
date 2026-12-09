@@ -55,6 +55,10 @@ class UpgradeConfigMixin(BaseModel):
     new_version: String = SctField(
         description="Assign new upgrade version, use it to upgrade to specific minor release. eg: 3.0.1",
     )
+    keep_stress_alive_during_upgrade: Boolean = SctField(
+        description="Relaunch a during-upgrade stress command that ends before the last node is upgraded, "
+        "in 5-minute passes. Only test_rolling_upgrade and test_generic_cluster_upgrade honor it",
+    )
     num_nodes_to_rollback: int = SctField(
         description="Number of nodes to upgrade and rollback in test_generic_cluster_upgrade",
     )
@@ -78,9 +82,6 @@ class UpgradeConfigMixin(BaseModel):
     )
     upgrade_sstables: Boolean = SctField(
         description="Whether to upgrade sstables as part of upgrade_node or not",
-    )
-    verify_data_after_entire_test: StringOrList = SctField(
-        description="Stress command to verify data integrity after the entire test.",
     )
     verify_stress_after_cluster_upgrade: StringOrList = SctField(
         description="Stress command(s) run after every node has been upgraded, to verify the upgraded cluster. See 'stress_cmd' for the format.",

@@ -10,26 +10,25 @@
 # See LICENSE for more details.
 #
 # Copyright (c) 2024 ScyllaDB
-from collections import defaultdict
-from itertools import count
 import json
 import logging
-from threading import Event, Thread
 import time
-from datetime import timezone, datetime
+from collections import defaultdict
+from datetime import datetime, timezone
+from itertools import count
+from threading import Event, Thread
 from typing import TYPE_CHECKING
 
 from argus.client import ArgusClient
 from argus.client.base import ArgusClientError
 from argus.client.generic_result import (
-    GenericResultTable,
     ColumnMetadata,
+    GenericResultTable,
     ResultType,
+    StaticGenericResultTable,
     Status,
     ValidationRule,
-    StaticGenericResultTable,
 )
-
 from sdcm.sct_events.event_counter import STALL_INTERVALS
 from sdcm.sct_events.system import FailedResultEvent
 
@@ -184,6 +183,7 @@ class ManagerSnapshotDetails(StaticGenericResultTable):
             ColumnMetadata(name="tag", unit="", type=ResultType.TEXT),
             ColumnMetadata(name="size", unit="GB", type=ResultType.INTEGER),
             ColumnMetadata(name="size_on_bucket", unit="GiB", type=ResultType.FLOAT),
+            ColumnMetadata(name="duration", unit="s", type=ResultType.DURATION),
             ColumnMetadata(name="locations", unit="", type=ResultType.TEXT),
             ColumnMetadata(name="ks_name", unit="", type=ResultType.TEXT),
             ColumnMetadata(name="cluster_id", unit="", type=ResultType.TEXT),
@@ -249,8 +249,11 @@ class IOPropertiesResultsTable(StaticGenericResultTable):
 
 
 class IOPropertiesDeviationResultsTable(StaticGenericResultTable):
-    def __init__(self, cluster_backend: str, instance_type: str):
-        super().__init__(name=f"{cluster_backend} - {instance_type} - Disk Performance Percent deviation")
+    def __init__(self, cluster_backend: str, instance_type: str, limit_pct: int):
+        super().__init__(
+            name=f"{cluster_backend} - {instance_type} - Disk Performance Percent deviation",
+            validation_rules={column.name: ValidationRule(fixed_limit=limit_pct) for column in self.Meta.Columns},
+        )
 
     class Meta:
         description = "io_properties.yaml percent deviation from pre-configured disk"
@@ -265,12 +268,21 @@ class IOPropertiesDeviationResultsTable(StaticGenericResultTable):
             ),
         ]
 
-        ValidationRules = {
-            "read_iops_pct_deviation": ValidationRule(fixed_limit=15),
-            "read_bandwidth_pct_deviation": ValidationRule(fixed_limit=15),
-            "write_iops_pct_deviation": ValidationRule(fixed_limit=15),
-            "write_bandwidth_pct_deviation": ValidationRule(fixed_limit=15),
-        }
+
+class MinicloudHostSizingTable(StaticGenericResultTable):
+    class Meta:
+        name = "Minicloud host sizing"
+        description = "Host figures and the guest sizes SCT derived from them"
+        Columns = [
+            ColumnMetadata(name="cpu_threads", unit="threads", type=ResultType.INTEGER),
+            ColumnMetadata(name="mem_total_gib", unit="GiB", type=ResultType.FLOAT),
+            ColumnMetadata(name="budget_gib", unit="GiB", type=ResultType.FLOAT),
+            ColumnMetadata(name="peak_guests", unit="", type=ResultType.INTEGER),
+            ColumnMetadata(name="db_memory_gib", unit="GiB", type=ResultType.FLOAT),
+            ColumnMetadata(name="db_vcpus", unit="", type=ResultType.INTEGER),
+            ColumnMetadata(name="loader_vcpus", unit="", type=ResultType.INTEGER),
+            ColumnMetadata(name="loader_memory_gib", unit="GiB", type=ResultType.FLOAT),
+        ]
 
 
 class LatteStressLatencyComparison(StaticGenericResultTable):
@@ -515,14 +527,16 @@ def send_iotune_results_to_argus(argus_client: ArgusClient, results: dict, node,
     submit_results_to_argus(argus_client, table)
 
     table = IOPropertiesDeviationResultsTable(
-        cluster_backend=params.get("cluster_backend"), instance_type=node.db_node_instance_type
+        cluster_backend=params.get("cluster_backend"),
+        instance_type=node.db_node_instance_type,
+        limit_pct=results["limit_pct"],
     )
     for key, value in results["deviation_pct"].items():
         table.add_result(
             column=f"{key}_pct_deviation",
             row="deviation_percent",
             value=value,
-            status=Status.PASS if value < 15 else Status.WARNING,
+            status=Status.UNSET,
         )
 
     submit_results_to_argus(argus_client, table)
@@ -558,9 +572,7 @@ class PeriodicDiskUsageToArgus:
         self.thread.join()
 
     def _unbalanced_status(self):
-        """
-        Return ERROR if balance enforcement is enabled, WARNING otherwise.
-        """
+        """Return ERROR if balance enforcement is enabled, WARNING otherwise."""
         if hasattr(self.cluster, "_enforce_balance") and self.cluster._enforce_balance:
             return Status.ERROR
         return Status.WARNING

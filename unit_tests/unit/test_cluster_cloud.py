@@ -1,26 +1,26 @@
 """Unit tests for cluster_cloud module."""
 
 import inspect
-
-import pytest
 from unittest.mock import MagicMock, patch
 
-from sdcm.cloud_api_client import ScyllaCloudAPIClient
+import pytest
+
 from sdcm.cluster import BaseNode
 from sdcm.cluster_cloud import (
-    xcloud_super_if_supported,
+    CloudNode,
     ScyllaCloudCluster,
     ScyllaCloudError,
-    CloudNode,
     VectorStoreSetCloud,
-)
-from sdcm.sct_config import SCTConfiguration
-from sdcm.utils.cloud_api_utils import (
-    build_cloud_cluster_name,
-    apply_keep_tag_to_name,
-    CLOUD_KEEP_ALIVE_HOURS,
+    xcloud_super_if_supported,
 )
 from sdcm.exceptions import WaitForTimeoutError
+from sdcm.sct_config import SCTConfiguration
+from sdcm.xcloud.api_client import ScyllaCloudAPIClient
+from sdcm.xcloud.cluster_config_utils import (
+    CLOUD_KEEP_ALIVE_HOURS,
+    apply_keep_tag_to_name,
+    build_cloud_cluster_name,
+)
 
 
 class TestXCloudSuperIfSupportedDecorator:
@@ -347,8 +347,8 @@ class TestScyllaCloudClusterUpdateKeepTag:
         assert mock_cluster.name == "test-user-abc12345-keep-024h"
 
 
-class TestCloudServiceInstallationOrdering:
-    """Test suite for _wait_for_cloud_service_installations."""
+class TestWaitForVectorSearchInstalled:
+    """Test suite for _wait_for_vector_search_installed."""
 
     @pytest.fixture
     def mock_cluster(self):
@@ -357,63 +357,53 @@ class TestCloudServiceInstallationOrdering:
         mock._cluster_id = 456
         mock.log = MagicMock()
         mock._api_client = MagicMock()
-
-        mock._wait_for_cloud_service_installations = lambda: ScyllaCloudCluster._wait_for_cloud_services(mock)
-        mock._get_pending_service_requests = lambda *args, **kwargs: ScyllaCloudCluster._get_pending_service_requests(
+        mock._find_cluster_request = lambda *args, **kwargs: ScyllaCloudCluster._find_cluster_request(
             mock, *args, **kwargs
         )
         mock._wait_for_cloud_request_completed = MagicMock()
         return mock
 
-    def test_manager_in_progress_vs_queued(self, mock_cluster):
-        """When Manager is IN_PROGRESS and VS is QUEUED, wait for Manager first."""
+    def test_waits_for_vs_request_in_progress(self, mock_cluster):
         mock_cluster._api_client.get_cluster_requests.return_value = [
-            {"id": 1, "requestType": "INSTALL_MANAGER", "status": "IN_PROGRESS"},
-            {"id": 2, "requestType": "INSTALL_VECTOR_SEARCH", "status": "QUEUED"},
-        ]
-
-        mock_cluster._wait_for_cloud_service_installations()
-
-        calls = mock_cluster._wait_for_cloud_request_completed.call_args_list
-        assert len(calls) == 2
-        assert calls[0] == ((), {"request_id": 1, "request_type": "INSTALL_MANAGER"})
-        assert calls[1] == ((), {"request_id": 2, "request_type": "INSTALL_VECTOR_SEARCH"})
-
-    def test_vs_in_progress_manager_queued(self, mock_cluster):
-        """When VS is IN_PROGRESS and Manager is QUEUED, wait for VS first."""
-        mock_cluster._api_client.get_cluster_requests.return_value = [
-            {"id": 1, "requestType": "INSTALL_MANAGER", "status": "QUEUED"},
             {"id": 2, "requestType": "INSTALL_VECTOR_SEARCH", "status": "IN_PROGRESS"},
         ]
 
-        mock_cluster._wait_for_cloud_service_installations()
+        ScyllaCloudCluster._wait_for_vector_search_installed(mock_cluster)
 
-        calls = mock_cluster._wait_for_cloud_request_completed.call_args_list
-        assert len(calls) == 2
-        assert calls[0] == ((), {"request_id": 2, "request_type": "INSTALL_VECTOR_SEARCH"})
-        assert calls[1] == ((), {"request_id": 1, "request_type": "INSTALL_MANAGER"})
+        mock_cluster._wait_for_cloud_request_completed.assert_called_once_with(
+            request_id=2, request_type="INSTALL_VECTOR_SEARCH"
+        )
 
-    def test_one_already_completed(self, mock_cluster):
-        """When one service is already COMPLETED, only wait for the other."""
+    def test_skips_wait_when_vs_request_completed(self, mock_cluster):
         mock_cluster._api_client.get_cluster_requests.return_value = [
-            {"id": 1, "requestType": "INSTALL_MANAGER", "status": "COMPLETED"},
-            {"id": 2, "requestType": "INSTALL_VECTOR_SEARCH", "status": "IN_PROGRESS"},
-        ]
-
-        mock_cluster._wait_for_cloud_service_installations()
-
-        calls = mock_cluster._wait_for_cloud_request_completed.call_args_list
-        assert len(calls) == 1
-        assert calls[0] == ((), {"request_id": 2, "request_type": "INSTALL_VECTOR_SEARCH"})
-
-    def test_both_already_completed(self, mock_cluster):
-        """When both services are already COMPLETED, no waiting needed."""
-        mock_cluster._api_client.get_cluster_requests.return_value = [
-            {"id": 1, "requestType": "INSTALL_MANAGER", "status": "COMPLETED"},
             {"id": 2, "requestType": "INSTALL_VECTOR_SEARCH", "status": "COMPLETED"},
         ]
 
-        mock_cluster._wait_for_cloud_service_installations()
+        ScyllaCloudCluster._wait_for_vector_search_installed(mock_cluster)
+
+        mock_cluster._wait_for_cloud_request_completed.assert_not_called()
+
+    @patch("sdcm.cluster_cloud.time.sleep")
+    def test_retries_until_vs_request_appears(self, mock_sleep, mock_cluster):
+        mock_cluster._api_client.get_cluster_requests.side_effect = [
+            [],
+            [{"id": 2, "requestType": "INSTALL_VECTOR_SEARCH", "status": "QUEUED"}],
+        ]
+
+        ScyllaCloudCluster._wait_for_vector_search_installed(mock_cluster)
+
+        assert mock_sleep.call_count == 1
+        mock_cluster._wait_for_cloud_request_completed.assert_called_once_with(
+            request_id=2, request_type="INSTALL_VECTOR_SEARCH"
+        )
+
+    @patch("sdcm.cluster_cloud.time.sleep")
+    def test_raises_when_vs_request_never_appears(self, mock_sleep, mock_cluster):
+        mock_cluster._api_client.get_cluster_requests.return_value = []
+
+        with pytest.raises(ScyllaCloudError, match="INSTALL_VECTOR_SEARCH request did not appear"):
+            ScyllaCloudCluster._wait_for_vector_search_installed(mock_cluster)
+
         mock_cluster._wait_for_cloud_request_completed.assert_not_called()
 
 
@@ -557,6 +547,24 @@ def _build_real_cloud_cluster():
 def test_cloud_cluster_datacenter_is_list():
     cluster_obj = _build_real_cloud_cluster()
     assert cluster_obj.datacenter == ["us-east-1"]
+
+
+def test_cloud_cluster_id_before_cluster_created_raises():
+    """Reading cluster_id before the cluster is created must fail at once, not send cluster_id=None to the API."""
+    cluster_obj = _build_real_cloud_cluster()
+
+    with pytest.raises(ScyllaCloudError, match="Cluster ID is not set"):
+        _ = cluster_obj.cluster_id
+
+
+def test_cloud_cluster_exposes_api_client_and_ids_once_created():
+    """Helpers outside the cluster rely on its public API client, account ID and cluster ID."""
+    cluster_obj = _build_real_cloud_cluster()
+    cluster_obj._cluster_id = 456
+
+    assert cluster_obj.cluster_id == 456
+    assert cluster_obj.account_id == 123
+    assert cluster_obj.api_client.get_current_account_id() == 123
 
 
 def test_update_racks_count_from_nodes():
@@ -779,6 +787,49 @@ def test_prepare_cluster_config_expands_knob_to_node_count(mock_test_name, mock_
     cluster = _mock_cluster_for_prepare_config(az_knob=",".join(az_ids))
     config = ScyllaCloudCluster._prepare_cluster_config(cluster, node_count=6, instance_type=None)
     assert config["availability_zone_ids"] == az_ids * 2
+
+
+@pytest.mark.parametrize(
+    "instance_types,expected_ids",
+    [
+        (["i8g.large"], [1]),
+        (["i8g.large", "i8g.xlarge"], [1, 2]),
+        ([], []),
+    ],
+)
+def test_resolve_scaling_config_replaces_instance_types_with_ids(instance_types, expected_ids):
+    cluster = _mock_cluster_for_prepare_config()
+    ids = {"i8g.large": 1, "i8g.xlarge": 2}
+    cluster._api_client.get_instance_id_by_name = MagicMock(side_effect=lambda **kw: ids[kw["instance_type_name"]])
+    cluster.xcloud_scaling_config = {"Mode": "xcloud", "InstanceTypes": instance_types}
+
+    scaling_config = ScyllaCloudCluster._resolve_scaling_config(cluster)
+
+    assert scaling_config == {"Mode": "xcloud", "InstanceTypeIDs": expected_ids}
+    assert cluster.xcloud_scaling_config == {"Mode": "xcloud", "InstanceTypes": instance_types}, (
+        "original config must not be mutated"
+    )
+
+
+def test_resolve_scaling_config_without_instance_types():
+    cluster = _mock_cluster_for_prepare_config()
+    cluster.xcloud_scaling_config = {"Mode": "xcloud", "InstanceFamilies": ["i8g"]}
+
+    assert ScyllaCloudCluster._resolve_scaling_config(cluster) == cluster.xcloud_scaling_config
+    cluster._api_client.get_instance_id_by_name.assert_not_called()
+
+
+@patch("sdcm.cluster_cloud.get_username", return_value="user")
+@patch("sdcm.cluster_cloud.get_test_name", return_value="test")
+def test_prepare_cluster_config_sends_resolved_scaling_config(mock_test_name, mock_username):
+    cluster = _mock_cluster_for_prepare_config()
+    cluster.xcloud_scaling_config = {"Mode": "xcloud", "InstanceTypes": ["i8g.large"]}
+    cluster._resolve_scaling_config = MagicMock(return_value={"Mode": "xcloud", "InstanceTypeIDs": [1]})
+
+    config = ScyllaCloudCluster._prepare_cluster_config(cluster, node_count=3, instance_type=None)
+
+    assert config["scaling"] == {"Mode": "xcloud", "InstanceTypeIDs": [1]}
+    assert config["number_of_nodes"] == 0
 
 
 def test_cloud_node_accepts_every_wait_db_up_argument_of_its_base():

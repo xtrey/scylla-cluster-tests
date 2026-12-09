@@ -16,8 +16,8 @@ from pathlib import Path
 import pytest
 
 from sdcm.utils.trigger_matrix.config import load_matrix_config
-from sdcm.utils.trigger_matrix.models import JobConfig
 from sdcm.utils.trigger_matrix.filters import filter_jobs
+from sdcm.utils.trigger_matrix.models import JobConfig
 from sdcm.utils.trigger_matrix.parameters import build_job_parameters
 from sdcm.utils.trigger_matrix.versions import _branch_directory_id, _extract_branch_from_version
 
@@ -32,6 +32,7 @@ ROLLING_UPGRADE_YAML = Path(__file__).parents[3] / "configurations" / "triggers"
         ("2025.4", "2025.4"),
         ("2025.4.1-0.20250601.abc123def456-1", "2025.4"),
         ("2026.2.0~dev-0.20260322.f51126483167", "2026.2"),
+        ("2026.4.0-rc1", "2026.4"),
         ("master", "master"),
         ("", ""),
     ],

@@ -23,7 +23,7 @@ test_metadata:
   workload: write
   nemesis_labels:
     - SisyphusMonkey
-  team_ownership: core-test-infra
+  team_ownership: scylladb/testing-infrastructure
 
 test_duration: 60
 data_validation: |
@@ -50,6 +50,8 @@ prepare_write_cmd:  ["scylla-bench -workload=sequential -mode=write -max-rate=30
                     ]
 
 n_loaders: 1
+# cassandra-stress runs next to gemini on one loader. configurations/limit-cs-memory.yaml explains the limit.
+cs_docker_memory_limit_percent: 25
 alternator_use_dns_routing: false
 sizing_db:
   vcpu: '>=2'
@@ -66,3 +68,5 @@ user_prefix: 'PR-provision-test'
 instance_provision: 'spot'
 
 use_preinstalled_scylla: true
+
+max_events_severities: ["DatabaseLogEvent.OVERSIZED_ALLOCATION=WARNING"]

@@ -2,11 +2,12 @@ import datetime
 import json
 import logging
 import random
+import threading
 from pathlib import Path
 
+from sdcm.exceptions import SstablesNotFound
 from sdcm.paths import SCYLLA_YAML_PATH
 from sdcm.utils.version_utils import ComparableScyllaVersion
-from sdcm.exceptions import SstablesNotFound
 
 
 class NonDeletedTombstonesFound(Exception):
@@ -52,33 +53,59 @@ class SstableUtils:
         return tombstones_num
 
     def get_sstables(self, from_minutes_ago: int = 0):
+        """Return the "-Data.db" paths of the complete sstables of the table.
+
+        An sstable without a "TOC.txt" is left out. It is incomplete: Scylla stopped while it wrote
+        the sstable (e.g. a tablet migration stream aborted by the stop) or while it deleted it,
+        and removes it on start. The "scylla sstable" tool fails on such an sstable.
+        """
         selected_sstables = []
         ks_cf_path = self.ks_cf.replace(".", "/")
-        find_cmd = f"find /var/lib/scylla/data/{ks_cf_path}-*/*-big-Data.db -maxdepth 1 -type f"
-        if from_minutes_ago:
-            find_cmd += f" -cmin -{from_minutes_ago}"
+        time_filter = f" -cmin -{from_minutes_ago}" if from_minutes_ago else ""
+        find_cmd = (
+            f"find /var/lib/scylla/data/{ks_cf_path}-*/ -maxdepth 1 -type f"
+            rf" \( -name '*-big-Data.db'{time_filter} -o -name '*-big-TOC.txt' \)"
+        )
         sstables_res = self.db_node.remoter.sudo(find_cmd, verbose=True, ignore_status=True)
         if sstables_res.stderr:
             self.log.debug("Failed to get sstables for %s. Error: %s", self.ks_cf, sstables_res.stderr)
         else:
-            selected_sstables = sstables_res.stdout.split()
+            files = sstables_res.stdout.split()
+            tocs = {path for path in files if path.endswith("-TOC.txt")}
+            for path in files:
+                if not path.endswith("-Data.db"):
+                    continue
+                if path.removesuffix("Data.db") + "TOC.txt" in tocs:
+                    selected_sstables.append(path)
+                else:
+                    self.log.debug("Skip the incomplete sstable %s: it has no TOC.txt", path)
 
         message = f"filtered by last {from_minutes_ago} minutes" if from_minutes_ago else "(not filtered by time)"
         self.log.debug("Got %s sstables %s", len(selected_sstables), message)
         return selected_sstables
 
-    def check_that_sstables_are_encrypted(self, sstables=None, expected_bool_value: bool = True) -> list:
+    def check_that_sstables_are_encrypted(
+        self, sstables=None, expected_bool_value: bool = True, stop_event: threading.Event | None = None
+    ) -> None:
+        """Check that the sstables are encrypted.
+
+        Once 'stop_event' is set, the check ends before the next sstable and gives no verdict.
+        """
         if not sstables:
             sstables = self.get_sstables()
         if isinstance(sstables, str):
             sstables = [sstables]
         sstables_encrypted_mapping = {}
+        deleted_count, misordered_count = 0, 0
 
         if not sstables:
             raise SstablesNotFound(f"sstables for '{self.keyspace}.{self.table}' wasn't found")
 
         dump_cmd = get_sstable_metadata_dump_command(self.db_node, self.keyspace, self.table)
-        for sstable in sstables:
+        for checked_count, sstable in enumerate(sstables):
+            if stop_event and stop_event.is_set():
+                self.log.debug("Stopped the encryption check after %s of %s sstables", checked_count, len(sstables))
+                return
             sstables_res = self.db_node.remoter.sudo(f"{dump_cmd} {sstable}", ignore_status=True, verbose=True)
 
             self.log.debug("sstables_res.stdout: %s", sstables_res.stdout)
@@ -101,16 +128,11 @@ class SstableUtils:
             #       /var/.../me-3g9s_1eqc_2z60w2ushgma9j7ypu-big-Statistics.db)
             elif "malformed_sstable_exception (Buffer improperly sized to hold requested data" in sstables_res.stderr:
                 sstables_encrypted_mapping[sstable] = True
-            # NOTE: case when sstable was concurrently deleted:
-            #       [shard 0:main] seastar - Exiting on unhandled exception: \
-            #       sstables::malformed_sstable_exception \
-            #       (/var/.../me-3g9s_1941_4web4236cvthbyawsi-big-TOC.txt: file not found)
-            elif (
-                " file not found)" in sstables_res.stderr
-                or "Cannot find file" in sstables_res.stderr
-                or "No such file or directory" in sstables_res.stderr
-            ):
+            # NOTE: case when sstable was concurrently deleted, e.g. by compaction.
+            #       Checked by file existence because the error text differs between Scylla versions.
+            elif not self.db_node.remoter.sudo(f"test -e {sstable}", ignore_status=True).ok:
                 self.log.debug("'%s' sstable doesn't exist anymore. Skipping it.", sstable)
+                deleted_count += 1
             # NOTE: case when
             #       Could not load SSTable: /var/.../me-3g9w_104a_01xg12j55gjivrwtt5-big-Data.db: \
             #       sstables::malformed_sstable_exception (/var/.../me-3g9w_104a_01xg12j55gjivrwtt5-big-Data.db: \
@@ -123,6 +145,7 @@ class SstableUtils:
                     "Not representative. Skipping it.",
                     sstable,
                 )
+                misordered_count += 1
             elif (
                 "NullPointerException" in sstables_res.stderr or "ArrayIndexOutOfBoundsException" in sstables_res.stderr
             ):
@@ -136,11 +159,16 @@ class SstableUtils:
         # NOTE: we read sstables in a concurrent environment.
         #       So, we can get failures trying to read some of them when it gets deleted concurrently...
         encryption_success_part, encryption_results = 0.79, list(sstables_encrypted_mapping.values())
-        assert encryption_results
+        if not encryption_results:
+            raise SstablesNotFound(
+                f"No sstables of '{self.keyspace}.{self.table}' left to check for encryption:"
+                f" {deleted_count} deleted and {misordered_count} misordered out of {len(sstables)}"
+            )
         assert encryption_results.count(expected_bool_value) / len(encryption_results) >= encryption_success_part, (
             "Sstables encryption check failed."
-            f" Success part: '{encryption_success_part}'. Expected bool value: '{expected_bool_value}'."
-            f" Encryption results: {encryption_results}"
+            f" Required success part: '{encryption_success_part}'. Expected bool value: '{expected_bool_value}'."
+            f" Results out of {len(encryption_results)}: True={encryption_results.count(True)},"
+            f" False={encryption_results.count(False)}, None={encryption_results.count(None)}"
         )
 
     def count_sstable_tombstones(self, sstable: str) -> int:
@@ -445,9 +473,7 @@ class SstableUtils:
         return has_tombstones
 
     def corrupt_sstables(self, sstables_to_corrupt_count: int = 1):
-        """
-        Corrupts sstables by replace it's content with random data.
-        """
+        """Corrupts sstables by replace it's content with random data."""
         sstables = self.get_sstables()
         sstables_to_corrupt_count = min(sstables_to_corrupt_count, len(sstables))
 

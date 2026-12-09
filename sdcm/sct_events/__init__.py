@@ -14,7 +14,7 @@
 import enum
 import json
 import logging
-from typing import Protocol, Optional, Type, runtime_checkable
+from typing import Optional, Protocol, Type, runtime_checkable
 
 
 class Severity(enum.Enum):
@@ -34,6 +34,7 @@ class SctEventProtocol(Protocol):
     subtype: Optional[str]
     event_timestamp: Optional[float]
     severity: Severity
+    event_id: str
 
     def __init__(self, *args, **kwargs): ...
 

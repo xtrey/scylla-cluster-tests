@@ -13,29 +13,30 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cached_property
-import re
-from typing import Any, TYPE_CHECKING
 from itertools import count
-from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import yaml
-from cachetools import cached, TTLCache
-from argus.client.generic_result import StaticGenericResultTable, ColumnMetadata, ResultType, Status
+from cachetools import TTLCache, cached
+
+from argus.client.generic_result import ColumnMetadata, ResultType, StaticGenericResultTable, Status
 
 if TYPE_CHECKING:
     from sdcm.cluster import BaseNode
 
+from sdcm.argus_results import submit_results_to_argus
 from sdcm.paths import SCYLLA_YAML_PATH
 from sdcm.remote import RemoteCmdRunner
 from sdcm.test_config import TestConfig
 from sdcm.utils.curl import curl_with_retry
 from sdcm.utils.decorators import retrying
 from sdcm.utils.metaclasses import Singleton
-from sdcm.argus_results import submit_results_to_argus
 
 LOGGER = logging.getLogger(__name__)
 
@@ -44,25 +45,20 @@ _I4I_LARGE_BASELINE_THROUGHPUT_MB_PER_SEC = 69
 _I4I_LARGE_SHARD_COUNT = 2
 
 
-def convert_to_mb(value) -> int:
-    pattern = re.compile(r"^(\d+(\.\d+)?) *([KMGT]?B)$")
-    match = pattern.match(value)
-    if match:
-        number = float(match.group(1))
-        suffix = match.group(3)
-        match suffix:
-            case "B":
-                number /= 1024 * 1024
-            case "KB":
-                number /= 1024
-            case "GB":
-                number *= 1024
-            case "TB":
-                number *= 1024 * 1024
-            case "PB":
-                number *= 1024 * 1024 * 1024
-        return int(number)
-    raise ValueError(f"Couldn't parse value {value} to MB")
+BINARY_PREFIX_EXPONENTS = {"K": 1, "M": 2, "G": 3, "T": 4, "P": 5}
+NODETOOL_SIZE_PATTERN = re.compile(rf"^(\d+(?:\.\d+)?) *(?:bytes|B|([{''.join(BINARY_PREFIX_EXPONENTS)}])i?B)$")
+
+
+def nodetool_size_to_mb(value) -> int:
+    """Convert a nodetool size such as "6.50 GiB", "100.00 GB" or "512 bytes" to MiB.
+
+    nodetool divides by 1024 for the IEC labels (KiB, GiB) and the legacy labels (KB, GB) alike.
+    """
+    match = NODETOOL_SIZE_PATTERN.match(value)
+    if not match:
+        raise ValueError(f"Couldn't parse value {value} to MB")
+    number, prefix = match.groups()
+    return int(float(number) * 1024 ** (BINARY_PREFIX_EXPONENTS.get(prefix, 0) - 2))
 
 
 class NodeLoadInfoService:
@@ -139,7 +135,7 @@ class NodeLoadInfoService:
     def node_data_size_mb(self) -> int:
         for line in self._get_nodetool_info().splitlines():
             if line.startswith("Load"):
-                return convert_to_mb(line.split(":")[1].strip())
+                return nodetool_size_to_mb(line.split(":")[1].strip())
         raise ValueError("Couldn't find Load in nodetool info response")
 
     @property
@@ -159,7 +155,7 @@ class NodeLoadInfoService:
         for prefix in ("node_filesystem_size_bytes", "node_filesystem_size"):
             for key, value in metrics.items():
                 if key.startswith(prefix) and 'mountpoint="/var/lib/scylla"' in key:
-                    return convert_to_mb(f"{int(float(value))} B")
+                    return int(float(value)) // 1024**2
         raise ValueError("Couldn't find node_filesystem_size_bytes for /var/lib/scylla in node_exporter metrics")
 
     @property
@@ -175,9 +171,7 @@ class NodeLoadInfoService:
         return re.compile(r".*group=\"(?P<group>.*)\",shard=\"(?P<shard>\d+)")
 
     def scylla_scheduler_shares(self) -> dict:
-        """
-        output example: {"sl:sl200": [200, 200], "sl:default": [1000, 1000]}
-        """
+        """Output example: {"sl:sl200": [200, 200], "sl:default": [1000, 1000]}"""
         scheduler_group_shares = defaultdict(list)
         all_metrics = self._get_metrics(port=9180)
         for key, value in all_metrics.items():
@@ -195,12 +189,12 @@ class NodeLoadInfoService:
 
     @cached_property
     def read_bandwidth_mb(self) -> float:
-        """based on io_properties.yaml in MB/s"""
+        """Based on io_properties.yaml in MB/s"""
         return self._io_properties["disks"][0]["read_bandwidth"] / 1024 / 1024
 
     @cached_property
     def write_bandwidth_mb(self) -> float:
-        """based on io_properties.yaml in MB/s"""
+        """Based on io_properties.yaml in MB/s"""
         return self._io_properties["disks"][0]["write_bandwidth"] / 1024 / 1024
 
     @cached_property
@@ -245,7 +239,8 @@ class NodeLoadInfoService:
 class AdaptiveTimeoutStore(metaclass=Singleton):
     """Class for storing metrics and other info related to adaptive timeouts.
 
-    Used for future reference/node operations time tracking and calculations optimization."""
+    Used for future reference/node operations time tracking and calculations optimization.
+    """
 
     def store(
         self,
@@ -300,18 +295,14 @@ class AdaptiveTimeoutResultsTable(StaticGenericResultTable):
 
 
 class ArgusAdaptiveTimeoutStore(AdaptiveTimeoutStore):
-    """
-    Report adaptive timeout results to Argus.
-    """
+    """Report adaptive timeout results to Argus."""
 
     def __init__(self):
         self.test_config = TestConfig()
         self.cycle_counters = defaultdict(count)
 
     def send_adaptive_timeout_results_to_argus(self, result: ArgusAdaptiveTimeoutResult):
-        """
-        Send adaptive timeout results to Argus.
-        """
+        """Send adaptive timeout results to Argus."""
         if not self.test_config.argus_client_ready():
             LOGGER.warning("Will not submit to argus - no client initialized")
             return

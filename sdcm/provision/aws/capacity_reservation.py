@@ -12,19 +12,19 @@
 # Copyright (c) 2024 ScyllaDB
 import logging
 import time
-from datetime import datetime, timedelta, timezone
-from typing import List, Dict, Tuple
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Tuple
 
-from botocore.exceptions import ClientError
 import boto3
+from botocore.exceptions import ClientError
 
 from sdcm.exceptions import CapacityReservationError
 from sdcm.test_config import TestConfig
 from sdcm.utils.aws_region import AwsRegion
+from sdcm.utils.aws_utils import tags_as_ec2_tags
 from sdcm.utils.common import all_aws_regions
 from sdcm.utils.parallel_object import ParallelObject
-from sdcm.utils.aws_utils import tags_as_ec2_tags
 
 LOGGER = logging.getLogger(__name__)
 
@@ -32,7 +32,8 @@ LOGGER = logging.getLogger(__name__)
 class SCTCapacityReservation:
     """Class for managing capacity reservations for AWS instances.
 
-    Serves namespacing for capacity reservations and provides methods for creating and cancelling reservations."""
+    Serves namespacing for capacity reservations and provides methods for creating and cancelling reservations.
+    """
 
     reservations: Dict[str, Dict[str, str]] = {}
 

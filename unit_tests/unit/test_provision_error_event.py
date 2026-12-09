@@ -17,11 +17,19 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
+from ssh2.exceptions import AuthenticationError
+
+from sdcm.remote.base import RetryableNetworkException
+from sdcm.remote.libssh2_client.exceptions import ConnectTimeout, FailedToRunCommand
+
+
+def _remoter_error(ssh_error: Exception) -> RetryableNetworkException:
+    """Build the error that 'remoter.run()' raises when the SSH connection fails."""
+    return RetryableNetworkException(str(ssh_error), original=FailedToRunCommand(MagicMock(), ssh_error))
 
 
 def test_provision_resources_sends_error_event_to_argus():
     """Test that provision_resources sends error event to Argus on failure."""
-
     # Mock the necessary components
     with (
         patch("sct.init_and_verify_sct_config") as mock_config,
@@ -80,14 +88,6 @@ def test_provision_resources_sends_error_event_to_argus():
 
         # Verify TEST_ERROR status was set
         mock_argus_client.set_sct_run_status.assert_called_once()
-
-        # Verify events summary was submitted so the error appears in Argus events tab
-        mock_argus_client.submit_events.assert_called_once()
-        events_summary = mock_argus_client.submit_events.call_args[0][0]
-        assert len(events_summary) == 1
-        assert events_summary[0].severity == "CRITICAL"
-        assert events_summary[0].total_events == 1
-        assert "Failed to provision aws resources" in events_summary[0].messages[0]
 
         # Verify the run was finalized
         mock_argus_client.finalize_sct_run.assert_called_once()
@@ -170,14 +170,6 @@ def test_provision_resources_reports_config_init_failure_to_argus(monkeypatch, t
         # Verify TEST_ERROR status was set
         mock_argus_client.set_sct_run_status.assert_called_once()
 
-        # Verify events summary was submitted so the error appears in Argus events tab
-        mock_argus_client.submit_events.assert_called_once()
-        events_summary = mock_argus_client.submit_events.call_args[0][0]
-        assert len(events_summary) == 1
-        assert events_summary[0].severity == "CRITICAL"
-        assert events_summary[0].total_events == 1
-        assert "FileNotFoundError" in events_summary[0].messages[0]
-
         # Verify the run was finalized
         mock_argus_client.finalize_sct_run.assert_called_once()
 
@@ -212,3 +204,130 @@ def test_provision_resources_no_argus_report_without_test_id(monkeypatch):
 
         # Verify submit_event was NOT called
         assert not mock_argus_client.submit_event.called
+
+
+@pytest.mark.parametrize(
+    "create_instance_effect,expected_error",
+    [
+        pytest.param(
+            {"return_value": None},
+            "RuntimeError: SCT runner image was not found in us-east-1",
+            id="image_not_found",
+        ),
+        pytest.param(
+            {"side_effect": Exception("InsufficientInstanceCapacity")},
+            "Exception: InsufficientInstanceCapacity",
+            id="create_instance_raises",
+        ),
+    ],
+)
+def test_create_runner_instance_reports_creation_failure_to_argus(
+    monkeypatch, tmp_path, create_instance_effect, expected_error
+):
+    """A run whose SCT runner could not be created gets a CRITICAL event in Argus."""
+    monkeypatch.setenv("SCT_TEST_ID", "runner-test-id")
+    monkeypatch.setenv("SCT_CLUSTER_BACKEND", "aws")
+    # The command deletes and writes ./sct_runner_ip, keep it away from a real one.
+    monkeypatch.chdir(tmp_path)
+
+    with (
+        patch("sct.SCTConfiguration") as mock_config,
+        patch("sct.get_sct_runner") as mock_get_sct_runner,
+        patch("sct.get_test_config") as mock_test_config,
+        patch("sct.add_file_logger"),
+        patch("sdcm.utils.sct_cmd_helpers.get_all_regions", return_value=["us-east-1"]),
+    ):
+        mock_config.return_value.get.side_effect = lambda key, default=None: {"test_id": "runner-test-id"}.get(
+            key, default
+        )
+        mock_get_sct_runner.return_value.create_instance.configure_mock(**create_instance_effect)
+        mock_argus_client = MagicMock()
+        mock_test_config.return_value.argus_client.return_value = mock_argus_client
+
+        from sct import create_runner_instance  # noqa: PLC0415
+
+        result = CliRunner().invoke(
+            create_runner_instance,
+            ["--cloud-provider", "aws", "--region", "us-east-1", "--test-id", "runner-test-id", "--duration", "60"],
+        )
+
+    assert result.exit_code == 1
+    event_payload = mock_argus_client.submit_event.call_args.args[0]
+    assert event_payload["run_id"] == "runner-test-id"
+    assert event_payload["severity"] == "CRITICAL"
+    assert f"Failed to provision aws SCT runner: {expected_error}" in event_payload["message"]
+    mock_argus_client.set_sct_run_status.assert_called_once()
+    mock_argus_client.finalize_sct_run.assert_called_once()
+
+
+def test_create_runner_instance_reports_ssh_failure_to_argus(monkeypatch, tmp_path):
+    """The case from SCT-245: the runner is created, but SSH to it fails with an authentication error.
+
+    A stale SCT_TEST_ID left in the environment must not take the event away from the --test-id run.
+    """
+    monkeypatch.setenv("SCT_TEST_ID", "stale-test-id")
+    monkeypatch.setenv("SCT_CLUSTER_BACKEND", "oci")
+    monkeypatch.chdir(tmp_path)
+
+    with (
+        patch("sct.SCTConfiguration") as mock_config,
+        patch("sct.get_sct_runner") as mock_get_sct_runner,
+        patch("sct.get_test_config") as mock_test_config,
+        patch("sct.add_file_logger"),
+        patch("sdcm.utils.sct_cmd_helpers.get_all_regions", return_value=["us-ashburn-1"]),
+        patch("sct.time.sleep"),
+    ):
+        mock_config.return_value.get.side_effect = lambda key, default=None: {"test_id": "stale-test-id"}.get(
+            key, default
+        )
+        sct_runner = mock_get_sct_runner.return_value
+        sct_runner.get_instance_public_ip.return_value = "10.0.0.1"
+        # ssh2-python raises it with no message
+        sct_runner.get_remoter.return_value.run.side_effect = _remoter_error(AuthenticationError())
+        mock_argus_client = MagicMock()
+        mock_test_config.return_value.argus_client.return_value = mock_argus_client
+
+        from sct import create_runner_instance  # noqa: PLC0415
+
+        result = CliRunner().invoke(
+            create_runner_instance,
+            ["--cloud-provider", "oci", "--region", "us-ashburn-1", "--test-id", "runner-test-id", "--duration", "60"],
+        )
+
+    assert result.exit_code == 1
+    assert sct_runner.get_remoter.return_value.run.call_count == 3
+    event_payload = mock_argus_client.submit_event.call_args.args[0]
+    assert event_payload["run_id"] == "runner-test-id"
+    assert (
+        "Failed to provision oci SCT runner: RuntimeError: Unable to SSH to the SCT runner at 10.0.0.1: "
+        "the runner refused the SSH key (AuthenticationError)"
+    ) in event_payload["message"]
+    mock_argus_client.set_sct_run_status.assert_called_once()
+
+
+def test_verify_runner_ssh_does_not_retry_unreachable_runner():
+    """An unreachable runner already used the whole connect timeout, so it fails at once."""
+    remoter = MagicMock()
+    remoter.run.side_effect = _remoter_error(ConnectTimeout("Failed to connect in 240 seconds"))
+
+    from sct import _verify_runner_ssh  # noqa: PLC0415
+
+    with patch("sct.time.sleep") as mock_sleep, pytest.raises(RuntimeError, match="ConnectTimeout"):
+        _verify_runner_ssh(remoter=remoter, host="10.0.0.1")
+
+    remoter.run.assert_called_once_with("true", timeout=200, verbose=False, retry=0, new_session=True)
+    mock_sleep.assert_not_called()
+
+
+def test_verify_runner_ssh_retries_failed_login():
+    """A login that fails once, right after the runner comes up, passes on the next attempt."""
+    remoter = MagicMock()
+    remoter.run.side_effect = [_remoter_error(AuthenticationError()), MagicMock()]
+
+    from sct import _verify_runner_ssh  # noqa: PLC0415
+
+    with patch("sct.time.sleep") as mock_sleep:
+        _verify_runner_ssh(remoter=remoter, host="10.0.0.1")
+
+    assert remoter.run.call_count == 2
+    mock_sleep.assert_called_once_with(30)

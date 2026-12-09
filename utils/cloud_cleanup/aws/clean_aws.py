@@ -2,10 +2,11 @@
 
 import argparse
 import datetime
-import os
-import time
 import logging
+import os
 import sys
+import time
+
 import boto3
 import pytz
 from botocore.config import Config
@@ -397,9 +398,7 @@ def clean_dedicate_hosts(region_name):
 
 
 def clean_unattached_security_groups(region_name: str):
-    """
-    Clean unattached security groups in the specified AWS region.
-    """
+    """Clean unattached security groups in the specified AWS region."""
     deleted = 0
 
     if VERBOSE:
@@ -428,7 +427,7 @@ def clean_unattached_security_groups(region_name: str):
         tags = group.get("Tags", [])
         # Skip default and specific security groups, and one tagged with 'keep:alive'
         if (
-            group["GroupName"] in ("default", "SCT-2-sg", "SCT-builder-ssh-sg")
+            group["GroupName"] in ("default", "SCT-2-sg", "SCT-builder-ssh-sg", "SCT-builder-sg")
             or {"Key": "keep", "Value": "alive"} in tags
         ):
             continue

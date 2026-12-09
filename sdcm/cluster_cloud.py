@@ -11,43 +11,44 @@
 #
 # Copyright (c) 2025 ScyllaDB
 
-import os
+import copy
+import functools
 import ipaddress
 import logging
+import os
 import re
 import time
 from functools import cached_property
-from typing import Any
-import functools
 from pathlib import Path
+from typing import Any
 
 import requests
 
 from sdcm import cluster, wait
-from sdcm.cloud_api_client import ScyllaCloudAPIClient, CloudProviderType
 from sdcm.exceptions import WaitForTimeoutError
-from sdcm.reporting.tooling_reporter import VectorStoreVersionReporter
-from sdcm.utils.aws_region import AwsRegion
-from sdcm.utils.ci_tools import get_test_name
-from sdcm.utils.cidr_pool import CidrPoolManager, CidrAllocationError
-from sdcm.utils.cloud_api_utils import (
-    compute_cluster_exp_hours,
-    build_cloud_cluster_name,
-    apply_keep_tag_to_name,
-    parse_availability_zones,
-    expand_availability_zones,
-    CLOUD_KEEP_ALIVE_HOURS,
-)
-from sdcm.utils.gce_region import GceRegion
-from sdcm.utils.get_username import get_username
-from sdcm.utils.vector_store_utils import VectorStoreClusterMixin, VectorStoreNodeMixin
-from sdcm.test_config import TestConfig
-from sdcm.remote import RemoteLibSSH2CmdRunner, shell_script_cmd
-from sdcm.provision.network_configuration import ssh_connection_ip_type
 from sdcm.provision.common.utils import (
     configure_backoff_timeout,
     configure_vector_target_script,
     install_vector_from_local_pkg,
+)
+from sdcm.provision.network_configuration import ssh_connection_ip_type
+from sdcm.remote import RemoteLibSSH2CmdRunner, shell_script_cmd
+from sdcm.reporting.tooling_reporter import VectorStoreVersionReporter
+from sdcm.test_config import TestConfig
+from sdcm.utils.aws_region import AwsRegion
+from sdcm.utils.ci_tools import get_test_name
+from sdcm.utils.cidr_pool import CidrAllocationError, CidrPoolManager
+from sdcm.utils.gce_region import GceRegion
+from sdcm.utils.get_username import get_username
+from sdcm.utils.vector_store_utils import VectorStoreClusterMixin, VectorStoreNodeMixin
+from sdcm.xcloud.api_client import CloudProviderType, ScyllaCloudAPIClient
+from sdcm.xcloud.cluster_config_utils import (
+    CLOUD_KEEP_ALIVE_HOURS,
+    apply_keep_tag_to_name,
+    build_cloud_cluster_name,
+    compute_cluster_exp_hours,
+    expand_availability_zones,
+    parse_availability_zones,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -160,9 +161,7 @@ ANSIBLE_VECTOR_ACTIVE_TIMEOUT = 300
 
 
 def download_vector_locally(arch="amd64", dest_dir="downloads"):
-    """
-    Download the latest vector.dev installer .deb for a given architecture.
-    """
+    """Download the latest vector.dev installer .deb for a given architecture."""
     os.makedirs(dest_dir, exist_ok=True)
     url = f"{VECTOR_BASE_URL}/vector_latest-1_{arch}.deb"
     dest = Path(dest_dir) / f"vector_latest-1_{arch}.deb"
@@ -350,13 +349,13 @@ class CloudNode(cluster.BaseNode):
         localhost = TestConfig().tester_obj().localhost
         return localhost.xcloud_connect_supported(self.parent_cluster.params)
 
-    def _get_ssh_address(self, localhost) -> dict:
-        return localhost.xcloud_connect_get_ssh_address(node=self)
+    def _ssh_address(self) -> dict:
+        return TestConfig().tester_obj().localhost.xcloud_connect_get_ssh_address(node=self)
 
     def _init_remoter(self, ssh_login_info=None):
         localhost = TestConfig().tester_obj().localhost
         if localhost.xcloud_connect_supported(self.parent_cluster.params):
-            ssh_login_info = self._get_ssh_address(localhost)
+            ssh_login_info = self._ssh_address()
             self.remoter = RemoteLibSSH2CmdRunner(**ssh_login_info)
             self.log.debug(self.remoter.ssh_debug_cmd())
         else:
@@ -397,10 +396,6 @@ class CloudNode(cluster.BaseNode):
 
         if not self._vector_is_active():
             raise ScyllaCloudError(f"vector.service is not active on node {self.name} after configuring remote logging")
-
-    def _vector_is_active(self) -> bool:
-        result = self.remoter.run("systemctl is-active vector.service", ignore_status=True, verbose=False)
-        return result.stdout.strip() == "active"
 
     def _vector_unit_present(self) -> bool:
         result = self.remoter.run("systemctl list-unit-files vector.service", ignore_status=True, verbose=False)
@@ -525,8 +520,8 @@ class CloudVSNode(VectorStoreNodeMixin, CloudNode):
             after_config=after_config,
         )
 
-    def _get_ssh_address(self, localhost) -> dict:
-        return localhost.xcloud_connect_get_vs_ssh_address(node=self)
+    def _ssh_address(self) -> dict:
+        return TestConfig().tester_obj().localhost.xcloud_connect_get_vs_ssh_address(node=self)
 
     @property
     def node_type(self) -> str:
@@ -566,8 +561,8 @@ class CloudManagerNode(CloudNode):
             after_config=after_config,
         )
 
-    def _get_ssh_address(self, localhost) -> dict:
-        return localhost.xcloud_connect_get_manager_ssh_address(node=self)
+    def _ssh_address(self) -> dict:
+        return TestConfig().tester_obj().localhost.xcloud_connect_get_manager_ssh_address(node=self)
 
     @property
     def node_type(self) -> str:
@@ -772,6 +767,20 @@ class ScyllaCloudCluster(cluster.BaseScyllaCluster, cluster.BaseCluster):
             account_id=self._account_id, cluster_id=self._cluster_id, enriched=True
         )["dc"]["id"]
 
+    @property
+    def api_client(self) -> ScyllaCloudAPIClient:
+        return self._api_client
+
+    @property
+    def account_id(self) -> int:
+        return self._account_id
+
+    @property
+    def cluster_id(self) -> int:
+        if not self._cluster_id:
+            raise ScyllaCloudError("Cluster ID is not set, the cluster is not created yet")
+        return self._cluster_id
+
     def _resolve_cluster_id(self) -> int:
         """Resolve cluster ID from test_id for cluster reuse"""
         search_pattern = str(self.uuid)[:8]
@@ -878,6 +887,7 @@ class ScyllaCloudCluster(cluster.BaseScyllaCluster, cluster.BaseCluster):
 
         self.log.debug("Cluster creation initiated. Cluster ID: %s", self._cluster_id)
         self._wait_for_cluster_ready()
+        self._init_manager_node()
 
         self.name = cluster_config["cluster_name"]
 
@@ -888,11 +898,8 @@ class ScyllaCloudCluster(cluster.BaseScyllaCluster, cluster.BaseCluster):
 
         nodes = self._init_nodes_from_cluster(count, dc_idx, rack)
         if self._deploy_vs_nodes:
-            self._wait_for_cloud_services()
+            self._wait_for_vector_search_installed()
             self._init_vector_store_cluster()
-            self._init_manager_node(wait_for_install=False)
-        else:
-            self._init_manager_node()
 
         if self.vector_store_cluster and len(self.vector_store_cluster.nodes) > 0:
             try:
@@ -984,79 +991,41 @@ class ScyllaCloudCluster(cluster.BaseScyllaCluster, cluster.BaseCluster):
 
         self.racks_count = configured_zone_count if configured_zones else 1
 
-    def _init_manager_node(self, wait_for_install: bool = True) -> None:
+    def _init_manager_node(self) -> None:
         localhost = TestConfig().tester_obj().localhost
         if not localhost.xcloud_connect_supported(self.params):
             self.log.debug("XCloud connectivity not supported, skipping Manager node initialization")
             return
 
         self.log.info("Initializing Manager node for cluster %s", self._cluster_id)
-        if wait_for_install:
-            self._wait_for_manager_node_ready()
-
         self.manager_node = CloudManagerNode(parent_cluster=self)
         self.manager_node._init_remoter()
         self.manager_node.wait_ssh_up()
         self.log.info("Manager node SSH connection established")
 
-    def _wait_for_cloud_services(self) -> None:
-        """Wait for both Manager and Vector Search services installation.
+    def _wait_for_vector_search_installed(self) -> None:
+        """Wait for the INSTALL_VECTOR_SEARCH request that Cloud schedules after cluster creation."""
+        self.log.info("Waiting for Vector Search installation")
+        request = self._find_cluster_request("INSTALL_VECTOR_SEARCH")
+        if request.get("status", "").upper() != "COMPLETED":
+            self._wait_for_cloud_request_completed(request_id=request["id"], request_type=request["requestType"])
+        self.log.info("Vector Search installation completed")
 
-        Cloud handles INSTALL_VECTOR_SEARCH and INSTALL_MANAGER requests sequentially
-        without a guaranteed order. This method detects which request is currently being
-        processed and waits for them one by one.
-        """
-        self.log.info("Waiting for cloud service installations (Manager + Vector Search)")
-
-        expected_types = {"INSTALL_MANAGER", "INSTALL_VECTOR_SEARCH"}
-        # wait for IN_PROGRESS first, then QUEUED
-        status_priority = {"IN_PROGRESS": 0, "QUEUED": 1, "COMPLETED": 2}
-
-        pending_requests = self._get_pending_service_requests(expected_types, status_priority)
-
-        for req in pending_requests:
-            self.log.debug("Waiting for %s (request ID: %s) to complete", req["requestType"], req["id"])
-            self._wait_for_cloud_request_completed(request_id=req["id"], request_type=req["requestType"])
-
-        self.log.info("All cloud service installations completed")
-
-    def _get_pending_service_requests(
-        self,
-        expected_types: set[str],
-        status_priority: dict[str, int],
-        retries: int = 5,
-        delay: int = 5,
-    ) -> list[dict]:
-        """Retrieve pending service requests and sort them by status priority."""
+    def _find_cluster_request(self, request_type: str, retries: int = 5, delay: int = 5) -> dict:
+        """Return the cluster request of the given type, polling until Cloud creates it."""
         for attempt in range(1, retries + 1):
             cluster_requests = self._api_client.get_cluster_requests(
                 account_id=self._account_id, cluster_id=self._cluster_id
             )
-            requests = [req for req in cluster_requests if req.get("requestType") in expected_types]
-            found_types = {req["requestType"] for req in requests}
+            request = next((req for req in cluster_requests if req.get("requestType") == request_type), None)
+            if request:
+                self.log.debug("Found %s request %s (status: %s)", request_type, request["id"], request.get("status"))
+                return request
 
-            if found_types == expected_types:
-                pending = [req for req in requests if req.get("status", "").upper() != "COMPLETED"]
-                pending.sort(key=lambda r: status_priority.get(r.get("status", "").upper(), 99))
-                self.log.debug(
-                    "Found all service requests: %s (%d pending)",
-                    ", ".join(f"{r['requestType']}={r['status']}" for r in requests),
-                    len(pending),
-                )
-                return pending
-
-            self.log.debug(
-                "Attempt %d/%d: missing service requests %s, retrying in %ds",
-                attempt,
-                retries,
-                expected_types - found_types,
-                delay,
-            )
+            self.log.debug("Attempt %d/%d: no %s request yet, retrying in %ds", attempt, retries, request_type, delay)
             time.sleep(delay)
 
-        raise ScyllaCloudError(
-            f"Not all expected service requests ({expected_types}) appeared after {retries} attempts"
-        )
+        raise ScyllaCloudError(f"{request_type} request did not appear after {retries} attempts")
 
     def _wait_for_cloud_request_completed(self, request_id: int, request_type: str, timeout: int = 600) -> None:
         """Wait for a specific cluster request to reach COMPLETED status."""
@@ -1085,11 +1054,30 @@ class ScyllaCloudCluster(cluster.BaseScyllaCluster, cluster.BaseCluster):
         )
         self.log.info("%s installation completed (request %s)", request_type, request_id)
 
-    def _prepare_cluster_config(self, node_count: int, instance_type: str) -> dict[str, Any]:
+    def _resolve_scaling_config(self) -> dict[str, Any]:
+        """Return a copy of xcloud_scaling_config with InstanceTypes names replaced by Cloud InstanceTypeIDs"""
+        scaling_config = copy.deepcopy(self.xcloud_scaling_config)
+        if "InstanceTypes" in scaling_config:
+            instance_types = scaling_config.pop("InstanceTypes")
+            scaling_config["InstanceTypeIDs"] = [
+                self._api_client.get_instance_id_by_name(
+                    cloud_provider_id=self.provider_id, region_id=self.region_id, instance_type_name=instance_type
+                )
+                for instance_type in instance_types
+            ]
+            self.log.debug(
+                "Resolved scaling InstanceTypes %s -> InstanceTypeIDs %s",
+                instance_types,
+                scaling_config["InstanceTypeIDs"],
+            )
+        return scaling_config
+
+    def _prepare_cluster_config(self, node_count: int, instance_type: str) -> dict[str, Any]:  # noqa: PLR0914
         if self.xcloud_scaling_config:
             node_count = 0
             instance_id = 0
             tablets_mode = "enforced"
+            scaling_config = self._resolve_scaling_config()
         else:
             instance_id = self._api_client.get_instance_id_by_name(
                 cloud_provider_id=self.provider_id,
@@ -1097,6 +1085,7 @@ class ScyllaCloudCluster(cluster.BaseScyllaCluster, cluster.BaseCluster):
                 instance_type_name=instance_type or self.params.cloud_provider_params.get("instance_type_db"),
             )
             tablets_mode = None
+            scaling_config = {}
 
         allowed_ips = [format_ip_with_cidr(self._api_client.client_ip)]
         allowed_ips.extend(format_ip_with_cidr(ip) for ip in self._allowed_ips)
@@ -1177,7 +1166,7 @@ class ScyllaCloudCluster(cluster.BaseScyllaCluster, cluster.BaseCluster):
             "encryption_at_rest": None,
             "maintenance_windows": [],
             "prom_proxy": True,
-            "scaling": self.xcloud_scaling_config,
+            "scaling": scaling_config,
             "vector_search": vs_config,
             "tablets": tablets_mode,
             "availability_zone_ids": availability_zone_ids,
@@ -1265,20 +1254,6 @@ class ScyllaCloudCluster(cluster.BaseScyllaCluster, cluster.BaseCluster):
                 f"Original error: {e}"
             )
             raise WaitForTimeoutError(enhanced_message) from e
-
-    def _wait_for_manager_node_ready(self, timeout: int = 600) -> None:
-        self.log.info("Waiting for Manager node installation to complete")
-        cluster_requests = self._api_client.get_cluster_requests(
-            account_id=self._account_id, cluster_id=self._cluster_id
-        )
-        mgr_request = next((req for req in cluster_requests if req.get("requestType") == "INSTALL_MANAGER"), None)
-        if not mgr_request:
-            self.log.warning("No INSTALL_MANAGER request found for cluster %s", self._cluster_id)
-            return
-
-        self._wait_for_cloud_request_completed(
-            request_id=mgr_request["id"], request_type="INSTALL_MANAGER", timeout=timeout
-        )
 
     def get_promproxy_config(self):
         """Retrieve Prometheus proxy configuration for Scylla Cloud cluster"""

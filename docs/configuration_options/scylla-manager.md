@@ -34,21 +34,10 @@ the bucket name to be used for backup (e.g., 'manager-backup-tests')
 **type:** str | list[str] → list[str] (appendable)
 
 **backend overrides:**
-- `manager-backup-tests-{region}`: aws, aws-siren, k8s-eks
+- `manager-backup-tests-{region}`: aws, oci, aws-siren, k8s-eks
 - `manager-backup-tests-sct-project-1-us-east1`: gce, gce-siren
 - `manager-backup-tests-us-east-1`: azure
 - `minio-bucket`: k8s-local-kind, k8s-local-kind-aws, k8s-local-kind-gce, k8s-gke
-
-
-<a id="backup_bucket_region"></a>
-
-## **backup_bucket_region** / SCT_BACKUP_BUCKET_REGION
-
-the AWS region of a bucket to be used for backup (e.g., 'eu-west-1')
-
-**default:** N/A
-
-**type:** str (appendable)
 
 
 <a id="manager_backup_restore_method"></a>
@@ -79,7 +68,7 @@ Port to be used by the manager to contact Prometheus
 
 Version of ScyllaDB to install as Manager backend
 
-**default:** 2025.4
+**default:** 2026.1
 
 **type:** str
 
@@ -104,6 +93,17 @@ Manager agent backup general configuration: checkers, transfers, low_level_retri
 **default:** N/A
 
 **type:** sdcm.mgmt.common.AgentBackupParameters
+
+
+<a id="mgmt_backup_keyspaces"></a>
+
+## **mgmt_backup_keyspaces** / SCT_MGMT_BACKUP_KEYSPACES
+
+Keyspaces and tables to back up by the Scylla Manager backup nemeses, as patterns of<br>the '--keyspace' option of 'sctool backup', e.g. 'keyspace1.standard1'.<br>When not set, 'MgmtBackup' backs up all the keyspaces,<br>and 'MgmtBackupSpecificKeyspaces' all the test keyspaces.
+
+**default:** N/A
+
+**type:** str | list[str] → list[str] (appendable)
 
 
 <a id="mgmt_docker_image"></a>
@@ -302,3 +302,6 @@ When define true, will install scylla management
 **default:** True
 
 **type:** bool
+
+**backend overrides:**
+- `False`: baremetal

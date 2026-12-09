@@ -13,25 +13,24 @@
 import abc
 from dataclasses import dataclass, replace
 from functools import cache
-from typing import List, Dict, Type, Any
 from pathlib import Path
+from typing import Any, Dict, List, Type
 
 from sdcm.keystore import KeyStore, SSHKey
 from sdcm.provision.network_configuration import network_interfaces_count, ssh_connection_ip_type
 from sdcm.provision.provisioner import DataDisk, InstanceDefinition
 from sdcm.sct_config import SCTConfiguration
 from sdcm.sct_provision.common.types import NodeTypeType
-
 from sdcm.sct_provision.user_data_objects import SctUserDataObject
 from sdcm.sct_provision.user_data_objects.apt_daily_triggers import DisableAptTriggersUserDataObject
-from sdcm.sct_provision.user_data_objects.scylla import ScyllaUserDataObject
-from sdcm.sct_provision.user_data_objects.sshd import SshdUserDataObject
-from sdcm.sct_provision.user_data_objects.syslog_ng import SyslogNgUserDataObject, SyslogNgExporterUserDataObject
-from sdcm.sct_provision.user_data_objects.vector_dev import VectorDevUserDataObject
-from sdcm.sct_provision.user_data_objects.walinuxagent import EnableWaLinuxAgent
 from sdcm.sct_provision.user_data_objects.docker_service import DockerUserDataObject
 from sdcm.sct_provision.user_data_objects.firewall import DisableFirewallUserDataObject
 from sdcm.sct_provision.user_data_objects.sct_agent import SctAgentUserDataObject
+from sdcm.sct_provision.user_data_objects.scylla import ScyllaUserDataObject
+from sdcm.sct_provision.user_data_objects.sshd import SshdUserDataObject
+from sdcm.sct_provision.user_data_objects.syslog_ng import SyslogNgExporterUserDataObject, SyslogNgUserDataObject
+from sdcm.sct_provision.user_data_objects.vector_dev import VectorDevUserDataObject
+from sdcm.sct_provision.user_data_objects.walinuxagent import EnableWaLinuxAgent
 from sdcm.test_config import TestConfig
 
 
@@ -39,7 +38,8 @@ from sdcm.test_config import TestConfig
 class RegionDefinition:
     """List of InstancesDefinitions and Provisioner creation attributes.
 
-    Contains complete information needed to create instances for given region and test id"""
+    Contains complete information needed to create instances for given region and test id
+    """
 
     backend: str
     test_id: str
@@ -132,7 +132,9 @@ class DefinitionBuilder(abc.ABC):
         }
         user_data = self._get_user_data_objects(node_type=node_type, instance_name=name)
         mapper = self.SCT_PARAM_MAPPER[node_type]
-        use_public_ip = ssh_connection_ip_type(self.params) in ("public", "ipv6") or node_type == "monitor"
+        # monitors follow ip_ssh_connections too (SCT-1420): no public IP on Azure and OCI; on GCE the
+        # node keeps its external NAT IP, but without `sct-allow-public` only Grafana (3000) is open
+        use_public_ip = ssh_connection_ip_type(self.params) in ("public", "ipv6")
         local_ssd_count = self.params.get(mapper.local_ssd_count) if mapper.local_ssd_count else 0
         pd_standard_disk_size = self.params.get(mapper.pd_standard_disk_size) if mapper.pd_standard_disk_size else 0
         pd_ssd_disk_size = self.params.get(mapper.pd_ssd_disk_size) if mapper.pd_ssd_disk_size else 0
@@ -222,10 +224,11 @@ class DefinitionBuilder(abc.ABC):
         return KeyStore().get_ssh_key_pair(name=Path(self.params.get("user_credentials_path")).name)
 
     def _get_node_count_for_each_region(self, n_list_or_int: list[int] | int) -> List[int]:
-        """generates node count for each region from configuration parameter string (e.g. n_db_nodes).
+        """Generates node count for each region from configuration parameter string (e.g. n_db_nodes).
         When parameter string has less regions defined than regions, fills with zero for each missing region.
 
-        E.g. regions: 'eastus westus centralus' and n_db_nodes: [2, 1] - will generate [2, 1, 0] list"""
+        E.g. regions: 'eastus westus centralus' and n_db_nodes: [2, 1] - will generate [2, 1, 0] list
+        """
         regions = self.params.get(self.REGION_MAP)
         region_count = len(regions)
         return ((n_list_or_int if isinstance(n_list_or_int, list) else [n_list_or_int]) + [0] * region_count)[
@@ -256,7 +259,8 @@ class DefinitionBuilder(abc.ABC):
 class RegionDefinitionBuilder:
     """Entry point for creation all needed information to create Provisioners and instances, based on SCT Configuration.
 
-    Each backend must register own callable (e.g. function) which will be used when given backend is used."""
+    Each backend must register own callable (e.g. function) which will be used when given backend is used.
+    """
 
     def __init__(self) -> None:
         self._builder_classes = {}
@@ -264,7 +268,8 @@ class RegionDefinitionBuilder:
     def register_builder(self, backend: str, builder_class: Type[DefinitionBuilder]) -> None:
         """Registers builder for given backend
 
-        Must be used before calling RegionDefinitionBuilder for given backend."""
+        Must be used before calling RegionDefinitionBuilder for given backend.
+        """
         self._builder_classes[backend] = builder_class
 
     def get_builder(self, params: SCTConfiguration, test_config: TestConfig, backend: str = None) -> DefinitionBuilder:

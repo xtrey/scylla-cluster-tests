@@ -14,7 +14,7 @@
 import logging
 import threading
 from functools import partial
-from typing import Tuple, Any
+from typing import Any, Tuple
 
 from sdcm.cluster import TestConfig
 from sdcm.sct_events.events_processes import (
@@ -35,7 +35,8 @@ class TestFailure(Exception):
 class EventsHandler(BaseEventsProcess[Tuple[str, Any], None], threading.Thread):
     """Runs handlers for events (according to EventsHandler.handlers mapping dict).
 
-    Handlers are created to gather additional information for issue investigation purposes."""
+    Handlers are created to gather additional information for issue investigation purposes.
+    """
 
     handlers = {
         "CassandraStressLogEvent.SchemaDisagreement": SchemaDisagreementHandler(),

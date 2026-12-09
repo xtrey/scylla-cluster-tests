@@ -9,6 +9,30 @@ jenkinsfiles:
 #
 # Jobs use absolute paths (scylla-doctor/oss/artifacts/...) since they live
 # under the scylla-doctor top-level folder, not under scylla-{branch}/.
+#
+# All jobs run in doctor-only mode (run_scylla_doctor_only), with the full edition.
+#
+# Every job carries an "os-<os>" label, the name of its artifact job. To run some of them
+# only, set labels_selector to alternatives separated by "/", e.g. "os-ubuntu2404/os-rhel10".
+#
+# Required trigger parameter: scylla_doctor_full_tarball_url
+#   The Scylla Doctor build under test. It is passed to every job. Set it in
+#   Jenkins "Build with Parameters", or with `sct.py trigger-matrix
+#   --scylla-doctor-full-tarball-url <url>`. Accepts any S3 URL form that
+#   utils/scylla_doctor.py:_parse_s3_url understands, for example:
+#     https://s3.amazonaws.com/<bucket>/<key>/scylla-doctor-1.11.4.tar.gz
+#     https://<bucket>.s3.<region>.amazonaws.com/<key>/scylla-doctor-1.11.4.tar.gz
+#   The trigger fails without it: a gate run must test the candidate build,
+#   never fall back to the latest released one.
+
+required_params:
+  - "scylla_doctor_full_tarball_url"
+
+# Like the old sd-release-gating pipeline, test supported Scylla versions only:
+# with scylla_version empty, the latest release of every supported version runs;
+# any other version given must belong to a supported release line, or the
+# trigger fails
+supported_versions_only: true
 
 defaults:
   provision_type: "on_demand"
@@ -16,8 +40,64 @@ defaults:
   post_behavior_loader_nodes: "destroy"
   post_behavior_monitor_nodes: "destroy"
   scylla_doctor_edition: "full"
+  run_scylla_doctor_only: "true"
+  # No per-job emails: the trigger mails one report for all jobs
+  email_recipients: ""
+  # Owner the jobs and their cloud resources are tagged with, unless the run names a user
+  requested_by_user: "scylla-doctor"
 
+# Operating systems: every artifact job of the sd-release-gating pipeline
+# (vars/sdReleaseGatingPipeline.groovy), so the trigger can replace it (SCT-1365).
+# Each region is the one the artifact job itself uses.
+# OEL9 is left out, as in sd-release-gating: there is no OEL9 AMI.
+# Docker is disabled for now: Scylla Doctor is being changed to skip by default
+# the collectors that cannot run in a container.
 jobs:
+
+  - job_name: "/scylla-doctor/oss/artifacts/artifacts-centos9-test"
+    backend: "gce"
+    wait: true
+    wait_timeout: 3600
+    fail_on_error: true
+    collect_results:
+      - "scylla_doctor_*_analysis.json"
+    labels:
+      - "gating"
+      - "os-centos9"
+
+  - job_name: "/scylla-doctor/oss/artifacts/artifacts-rocky9-test"
+    backend: "gce"
+    wait: true
+    wait_timeout: 3600
+    fail_on_error: true
+    collect_results:
+      - "scylla_doctor_*_analysis.json"
+    labels:
+      - "gating"
+      - "os-rocky9"
+
+  - job_name: "/scylla-doctor/oss/artifacts/artifacts-ubuntu2404-test"
+    backend: "gce"
+    wait: true
+    wait_timeout: 3600
+    fail_on_error: true
+    collect_results:
+      - "scylla_doctor_*_analysis.json"
+    labels:
+      - "gating"
+      - "os-ubuntu2404"
+
+  - job_name: "/scylla-doctor/oss/artifacts/artifacts-debian12-test"
+    backend: "gce"
+    wait: true
+    wait_timeout: 3600
+    fail_on_error: true
+    collect_results:
+      - "scylla_doctor_*_analysis.json"
+    labels:
+      - "gating"
+      - "os-debian12"
+
   - job_name: "/scylla-doctor/oss/artifacts/artifacts-ami-test"
     backend: "aws"
     wait: true
@@ -27,9 +107,102 @@ jobs:
       - "scylla_doctor_*_analysis.json"
     labels:
       - "gating"
+      - "os-ami"
     params:
       region: "eu-west-1"
-      scylla_doctor_edition: "full"
+
+  - job_name: "/scylla-doctor/oss/artifacts/artifacts-amazon2023-arm-test"
+    backend: "aws"
+    arch: "aarch64"
+    wait: true
+    wait_timeout: 7200
+    fail_on_error: true
+    collect_results:
+      - "scylla_doctor_*_analysis.json"
+    labels:
+      - "gating"
+      - "os-amazon2023-arm"
+    params:
+      region: "eu-west-1"
+
+  - job_name: "/scylla-doctor/oss/artifacts/artifacts-ubuntu2204-test"
+    backend: "gce"
+    wait: true
+    wait_timeout: 3600
+    fail_on_error: true
+    collect_results:
+      - "scylla_doctor_*_analysis.json"
+    labels:
+      - "gating"
+      - "os-ubuntu2204"
+
+  - job_name: "/scylla-doctor/oss/artifacts/artifacts-rhel10-test"
+    backend: "aws"
+    wait: true
+    wait_timeout: 7200
+    fail_on_error: true
+    collect_results:
+      - "scylla_doctor_*_analysis.json"
+    labels:
+      - "gating"
+      - "os-rhel10"
+    params:
+      region: "eu-west-1"
+
+  - job_name: "/scylla-doctor/oss/artifacts/artifacts-amazon2023-test"
+    backend: "aws"
+    wait: true
+    wait_timeout: 7200
+    fail_on_error: true
+    collect_results:
+      - "scylla_doctor_*_analysis.json"
+    labels:
+      - "gating"
+      - "os-amazon2023"
+    params:
+      region: "eu-west-1"
+
+  - job_name: "/scylla-doctor/oss/artifacts/artifacts-centos9-arm-test"
+    backend: "aws"
+    arch: "aarch64"
+    wait: true
+    wait_timeout: 7200
+    fail_on_error: true
+    collect_results:
+      - "scylla_doctor_*_analysis.json"
+    labels:
+      - "gating"
+      - "os-centos9-arm"
+    params:
+      region: "eu-west-1"
+
+  - job_name: "/scylla-doctor/oss/artifacts/artifacts-ubuntu2204-arm-test"
+    backend: "aws"
+    arch: "aarch64"
+    wait: true
+    wait_timeout: 7200
+    fail_on_error: true
+    collect_results:
+      - "scylla_doctor_*_analysis.json"
+    labels:
+      - "gating"
+      - "os-ubuntu2204-arm"
+    params:
+      region: "us-east-1"
+
+  - job_name: "/scylla-doctor/oss/artifacts/artifacts-ubuntu2404-arm-test"
+    backend: "aws"
+    arch: "aarch64"
+    wait: true
+    wait_timeout: 7200
+    fail_on_error: true
+    collect_results:
+      - "scylla_doctor_*_analysis.json"
+    labels:
+      - "gating"
+      - "os-ubuntu2404-arm"
+    params:
+      region: "eu-west-1"
 
   - job_name: "/scylla-doctor/oss/artifacts/artifacts-ami-arm-test"
     backend: "aws"
@@ -41,12 +214,13 @@ jobs:
       - "scylla_doctor_*_analysis.json"
     labels:
       - "gating"
+      - "os-ami-arm"
     params:
       region: "eu-west-1"
-      scylla_doctor_edition: "full"
 
   - job_name: "/scylla-doctor/oss/artifacts/artifacts-docker-test"
     backend: "aws"
+    disabled: true
     wait: true
     wait_timeout: 3600
     fail_on_error: true
@@ -54,8 +228,8 @@ jobs:
       - "scylla_doctor_*_analysis.json"
     labels:
       - "gating"
+      - "os-docker"
     params:
       region: "eu-west-1"
-      scylla_doctor_edition: "full"
 
-email_recipients: "qa@scylladb.com"
+email_recipients: "cx-customer-ops-eng@scylladb.com"

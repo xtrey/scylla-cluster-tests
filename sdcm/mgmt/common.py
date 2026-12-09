@@ -2,7 +2,7 @@ import logging
 import re
 from datetime import datetime, timedelta
 from enum import Enum, StrEnum
-from typing import Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import yaml
 from pydantic import BaseModel, ConfigDict
@@ -44,9 +44,7 @@ MANAGER_REPO_MASTER_LATEST = {
 
 
 class ScyllaManagerError(Exception):
-    """
-    A custom exception for Manager related errors
-    """
+    """A custom exception for Manager related errors"""
 
 
 # ---------------------------------------------------------------------------
@@ -59,6 +57,12 @@ class BackupRetentionLockMode(StrEnum):
     UNLOCKED = "unlocked"
     LOCKED = "locked"
     EVENT_BASED_HOLD = "event-based-hold"
+
+
+class RepairIncrementalMode(StrEnum):
+    INCREMENTAL = "incremental"
+    FULL = "full"
+    DISABLED = "disabled"
 
 
 class HostRestStatus(Enum):
@@ -382,9 +386,7 @@ def calculate_restore_metrics(
 
 
 def get_backup_size(mgr_cluster, task_id):
-    """
-    Returns the generated backup size of a given Manager backup Task.
-    """
+    """Returns the generated backup size of a given Manager backup Task."""
     res = mgr_cluster.sctool.run(cmd=f"progress {task_id} -c {mgr_cluster.id}", parse_table_res=False)
     match = BACKUP_SIZE_REGEX.search(res.stdout)
     if match:

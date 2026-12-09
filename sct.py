@@ -11,178 +11,187 @@
 # See LICENSE for more details.
 #
 # Copyright (c) 2021 ScyllaDB
-import platform
-from textwrap import dedent
+lazy import platform
+lazy from textwrap import dedent
 
 from sdcm.utils.mp_start import ensure_start_method
 
 ensure_start_method()
 
-from collections import defaultdict
-from datetime import datetime, timezone, timedelta, UTC
-import json
-import os
-import re
-import sys
-import unittest
-import logging
-import time
-import subprocess
-import traceback
-import pprint
-import xml.etree.ElementTree as ET
-from concurrent.futures import ProcessPoolExecutor
-from pathlib import Path
-from functools import partial, reduce
-from typing import List, Literal
-from uuid import UUID
+lazy import importlib
+lazy import json
+lazy import logging
+lazy import os
+lazy import pprint
+lazy import re
+lazy import subprocess
+lazy import sys
+lazy import time
+lazy import traceback
+lazy import unittest
+lazy import xml.etree.ElementTree as ET
+lazy from collections import defaultdict
+lazy from concurrent.futures import ProcessPoolExecutor
+lazy from datetime import UTC, datetime, timedelta, timezone
+lazy from functools import partial, reduce
+lazy from pathlib import Path
+lazy from typing import List, Literal
+lazy from uuid import UUID
 
-import pytest
-import click
-import yaml
-from rich.table import Table
-from argus.client.sct.types import EventsInfo, LogLink
-from argus.client.base import ArgusClientError
-from argus.common.enums import TestStatus
-from argus.common.sct_types import RawEventPayload
+lazy import click
+lazy import pytest
+lazy import yaml
+lazy from rich.table import Table
+lazy from ssh2.exceptions import AuthenticationError as SSH2AuthenticationError
 
-import sct_sizing
-import sct_ssh
-import sct_scan_issues
-from sdcm import sct_abs_path
-from sdcm.cloud_api_client import ScyllaCloudAPIClient, CloudProviderType
-from sdcm.cluster_cloud import extract_short_test_id_from_name
-from sdcm.keystore import KeyStore
-from sdcm.localhost import LocalHost
-from sdcm.provision import AzureProvisioner
-from sdcm.provision.aws.spot_placement_score import get_scores as get_spot_placement_scores
-from sdcm.provision.gce.capacity_advisor import get_zone_advice
-from sdcm.provision.provisioner import VmInstance, VmArch
-from sdcm.remote import LOCALRUNNER
-from sdcm.nemesis.monkey.runners import SisyphusMonkey
-from sdcm.sct_config import AWS_SUPPORTED_REGIONS, SCTConfiguration, init_and_verify_sct_config, available_backends
-from sdcm.sct_provision.common.layout import SCTProvisionLayout
-from sdcm.sct_provision.instances_provider import provision_sct_resources
-from sdcm.sct_runner import (
-    AwsSctRunner,
-    GceSctRunner,
-    AzureSctRunner,
-    OciSctRunner,
-    get_sct_runner,
-    clean_sct_runners,
-    update_sct_runner_tags,
-    list_sct_runners,
+lazy import sct_scan_issues
+lazy import sct_sizing
+lazy import sct_ssh
+lazy import sdcm.provision.azure.utils as azure_utils
+lazy from argus.client.base import ArgusClientError
+lazy from argus.client.sct.types import LogLink
+lazy from argus.common.enums import TestStatus
+lazy from argus.common.sct_types import RawEventPayload
+lazy from sdcm import sct_abs_path
+lazy from sdcm.cluster_cloud import extract_short_test_id_from_name
+lazy from sdcm.cluster_k8s import mini_k8s
+lazy from sdcm.keystore import KeyStore
+lazy from sdcm.localhost import LocalHost
+lazy from sdcm.logcollector import Collector
+lazy from sdcm.monitorstack.restore import (
+    get_monitoring_stack_services,
+    kill_running_monitoring_stack_services,
+    restore_monitoring_stack,
 )
-
-from sdcm.utils.ci_tools import get_job_name, get_job_url
-from sdcm.utils.decorators import retrying
-from sdcm.utils.git import get_git_commit_id, get_git_status_info, clone_repo
-from sdcm.utils.trigger_matrix.audit import audit_matrices
-from sdcm.utils.trigger_matrix.constants import VERSION_RESOLUTION_STRATEGIES
-from sdcm.utils.trigger_matrix.images import resolve_image_architecture, resolve_scylla_version_from_image
-from sdcm.utils.trigger_matrix.matrix import trigger_matrix as run_trigger_matrix
-from sdcm.utils.trigger_matrix.reporting import send_arch_audit_email
-from sdcm.utils.trigger_matrix.resolution import resolve_to_full_version
-from sdcm.utils.cloud_catalog.cost import RunCostEstimate, estimate_run_cost
-from sdcm.utils.cost_reporting import report_estimated_cost
-from sdcm.utils.argus import (
+lazy from sdcm.nemesis.generator import NemesisJobGenerator, generate_nemesis_yaml
+lazy from sdcm.nemesis.monkey.runners import SisyphusMonkey
+lazy from sdcm.provision import AzureProvisioner
+lazy from sdcm.provision.aws.spot_placement_score import get_scores as get_spot_placement_scores
+lazy from sdcm.provision.gce.capacity_advisor import get_zone_advice
+lazy from sdcm.provision.provisioner import VmInstance
+lazy from sdcm.remote import LOCALRUNNER
+lazy from sdcm.remote.libssh2_client.exceptions import AuthenticationException
+lazy from sdcm.sct_config import AWS_SUPPORTED_REGIONS, SCTConfiguration, available_backends, init_and_verify_sct_config
+lazy from sdcm.sct_provision.common.layout import SCTProvisionLayout
+lazy from sdcm.sct_provision.instances_provider import provision_sct_resources
+lazy from sdcm.sct_runner import (
+    clean_sct_runners,
+    get_sct_runner,
+    list_sct_runners,
+    update_sct_runner_tags,
+)
+lazy from sdcm.test_config import TestConfig
+lazy from sdcm.utils import spot_retry
+lazy from sdcm.utils.argus import (
     ReplayOnlyArgusSCTClient,
-    argus_offline_collect_events,
     create_proxy_argus_s3_url,
     get_argus_client,
     get_argus_use_tunnel_from_env,
 )
-from sdcm.utils.aws_kms import AwsKms
-from sdcm.utils.azure_region import AzureRegion
-from sdcm.utils.cloud_monitor import cloud_report, cloud_qa_report
-from sdcm.utils.cloud_monitor.cloud_monitor import cloud_non_qa_report
-from sdcm.utils.lint.env_builder import build_env
-from sdcm.utils.lint.jenkins_parser import parse_jenkinsfile, discover_pipeline_files
-from sdcm.utils.lint.docs_linter import lint_test_metadata
-from sdcm.utils.oci_utils import get_scylla_images_by_branch, get_scylla_images_by_version, list_instances_oci
-from sdcm.utils.common import (
+lazy from sdcm.utils.aws_builder import AwsBuilder, AwsCiBuilder, AwsFipsCiBuilder
+lazy from sdcm.utils.aws_kms import AwsKms
+lazy from sdcm.utils.aws_okta import try_auth_with_okta
+lazy from sdcm.utils.aws_peering import AwsVpcPeering
+lazy from sdcm.utils.aws_region import AwsRegion
+lazy from sdcm.utils.aws_utils import AwsArchType, get_arch_from_instance_type
+lazy from sdcm.utils.azure_region import AzureRegion
+lazy from sdcm.utils.builder_access import get_builder_ssh_sources
+lazy from sdcm.utils.ci_tools import get_job_name, get_job_url
+lazy from sdcm.utils.cloud_catalog.cost import RunCostEstimate, estimate_run_cost
+lazy from sdcm.utils.cloud_monitor import cloud_qa_report, cloud_report
+lazy from sdcm.utils.cloud_monitor.cloud_monitor import cloud_non_qa_report
+lazy from sdcm.utils.common import (
     S3Storage,
     aws_tags_to_dict,
     create_pretty_table,
-    rich_table_to_string,
+    download_and_unpack_logs,
+    find_equivalent_ami,
+    gce_meta_to_dict,
     get_ami_images,
     get_ami_images_versioned,
+    get_builder_by_test_id,
     get_gce_images,
     get_gce_images_versioned,
-    gce_meta_to_dict,
-    get_builder_by_test_id,
+    get_hdr_tags,
+    get_latest_scylla_release,
+    get_testrun_dir,
+    images_dict_in_json_format,
+    list_cloudformation_stacks_aws,
     list_clusters_eks,
     list_clusters_gke,
     list_elastic_ips_aws,
-    list_test_security_groups,
-    list_load_balancers_aws,
-    list_cloudformation_stacks_aws,
     list_instances_aws,
-    list_placement_groups_aws,
     list_instances_gce,
+    list_load_balancers_aws,
     list_logs_by_test_id,
+    list_placement_groups_aws,
     list_resources_docker,
+    list_test_security_groups,
+    rich_table_to_string,
     search_test_id_in_latest,
-    get_latest_scylla_release,
-    images_dict_in_json_format,
-    get_hdr_tags,
-    download_and_unpack_logs,
-    find_equivalent_ami,
-    get_testrun_dir,
 )
-from sdcm.nemesis.generator import generate_nemesis_yaml, NemesisJobGenerator
-from sdcm.utils.open_with_diff import OpenWithDiff, ErrorCarrier
-from sdcm.utils.resources_cleanup import (
+lazy from sdcm.utils.context_managers import environment
+lazy from sdcm.utils.cost_reporting import report_estimated_cost
+lazy from sdcm.utils.docker_utils import docker_hub_login, get_ip_address_of_container, running_in_podman
+lazy from sdcm.utils.gce_builder import GceBuilder
+lazy from sdcm.utils.gce_region import GceRegion
+lazy from sdcm.utils.gce_utils import (
+    SUPPORTED_PROJECTS,
+    GceZoneResolver,
+    configure_coredump_bucket,
+    gce_public_addresses,
+)
+lazy from sdcm.utils.get_username import get_username
+lazy from sdcm.utils.git import clone_repo, get_git_commit_id, get_git_status_info
+lazy from sdcm.utils.hdrhistogram import make_hdrhistogram_summary_by_interval
+lazy from sdcm.utils.jenkins_builder_labels import GROOVY_LABELS_FILE, builder_labels, unserved_labels
+lazy from sdcm.utils.jepsen import JepsenResults
+lazy from sdcm.utils.lint.docs_linter import lint_test_metadata
+lazy from sdcm.utils.lint.env_builder import build_env
+lazy from sdcm.utils.lint.jenkins_parser import discover_pipeline_files, parse_jenkinsfile
+lazy from sdcm.utils.log import disable_loggers_during_startup, setup_stdout_logger
+lazy from sdcm.utils.minicloud.activation import check_minicloud_reachability, set_minicloud_endpoint_env
+lazy from sdcm.utils.minicloud.bootstrap import ensure_minicloud_ready
+lazy from sdcm.utils.minicloud.config import MinicloudConfig
+lazy from sdcm.utils.minicloud.endpoint import AZURE_BACKENDS, get_minicloud_endpoint, is_minicloud_active
+lazy from sdcm.utils.minicloud.log_collection import (
+    collect_minicloud_guest_serial_logs,
+    collect_minicloud_logs,
+    collect_native_minicloud_log,
+)
+lazy from sdcm.utils.minicloud.manager import MinicloudManager, resolve_minicloud_sizing
+lazy from sdcm.utils.minicloud.tls import ca_bundle_for
+lazy from sdcm.utils.net import get_sct_runner_ip
+lazy from sdcm.utils.oci_builder import OciBuilder
+lazy from sdcm.utils.oci_peering import OciVcnPeering
+lazy from sdcm.utils.oci_region import OciRegion
+lazy from sdcm.utils.oci_utils import get_scylla_images_by_branch, get_scylla_images_by_version, list_instances_oci
+lazy from sdcm.utils.open_with_diff import ErrorCarrier, OpenWithDiff
+lazy from sdcm.utils.resources_cleanup import (
     clean_cloud_resources,
     clean_resources_according_post_behavior,
     init_argus_client,
 )
-from sdcm.utils.net import get_sct_runner_ip
-from sdcm.utils.jepsen import JepsenResults
-from sdcm.utils.docker_utils import docker_hub_login, running_in_podman
-from sdcm.utils.minicloud import (
-    MinicloudConfig,
-    MinicloudManager,
-    check_minicloud_reachability,
-    collect_minicloud_guest_serial_logs,
-    collect_minicloud_logs,
-    ensure_minicloud_ready,
-    get_minicloud_endpoint,
-    is_minicloud_active,
-    set_minicloud_endpoint_env,
+lazy from sdcm.utils.sct_cmd_helpers import CloudRegion, add_file_logger, get_all_regions, get_test_config
+lazy from sdcm.utils.scylla_sha import scylla_sha_from_version
+lazy from sdcm.utils.trigger_matrix.audit import audit_matrices
+lazy from sdcm.utils.trigger_matrix.config import load_matrix_config
+lazy from sdcm.utils.trigger_matrix.constants import VERSION_RESOLUTION_STRATEGIES
+lazy from sdcm.utils.trigger_matrix.images import resolve_image_architecture, resolve_scylla_version_from_image
+lazy from sdcm.utils.trigger_matrix.matrix import trigger_matrix_versions as run_trigger_matrix
+lazy from sdcm.utils.trigger_matrix.reporting import send_arch_audit_email
+lazy from sdcm.utils.trigger_matrix.resolution import (
+    check_only_supported_versions,
+    resolve_to_full_version,
+    supported_only_versions,
 )
-from sdcm.monitorstack.restore import (
-    restore_monitoring_stack,
-    get_monitoring_stack_services,
-    kill_running_monitoring_stack_services,
-)
-from sdcm.utils.log import setup_stdout_logger, disable_loggers_during_startup
-from sdcm.utils.aws_region import AwsRegion
-from sdcm.utils.aws_builder import AwsCiBuilder, AwsBuilder, AwsFipsCiBuilder
-from sdcm.utils.gce_region import GceRegion
-from sdcm.utils.gce_builder import GceBuilder
-from sdcm.utils.oci_region import OciRegion
-from sdcm.utils.oci_builder import OciBuilder
-from sdcm.utils.aws_peering import AwsVpcPeering
-from sdcm.utils.oci_peering import OciVcnPeering
-from sdcm.utils.get_username import get_username
-from sdcm.utils.sct_cmd_helpers import add_file_logger, CloudRegion, get_test_config, get_all_regions
-from sdcm.test_config import TestConfig
-from sdcm.utils.aws_utils import AwsArchType, get_arch_from_instance_type
-from sdcm.utils.aws_okta import try_auth_with_okta
-from sdcm.utils.gce_utils import SUPPORTED_PROJECTS, GceZoneResolver, gce_public_addresses
-from sdcm.utils.context_managers import environment
-from sdcm.cluster_k8s import mini_k8s
-from sdcm.utils.scylla_sha import scylla_sha_from_version
-from sdcm.utils.version_utils import get_s3_scylla_repos_mapping, parse_scylla_version_tag
-import sdcm.provision.azure.utils as azure_utils
-from utils.build_system.create_test_release_jobs import JenkinsPipelines
-from utils.build_system.throttle_categories import ThrottleCategoryManager, ThrottleCategory
-from utils.get_supported_scylla_base_versions import UpgradeBaseVersion, fetch_official_supported_versions
-from sdcm.utils.docker_utils import get_ip_address_of_container
-from sdcm.utils.hdrhistogram import make_hdrhistogram_summary_by_interval
-from unit_tests.unit.nemesis.fake_cluster import FakeTester
-from sdcm.logcollector import Collector
+lazy from sdcm.utils.version_utils import get_s3_scylla_repos_mapping, parse_scylla_version_tag
+lazy from sdcm.utils.vm_arch import AWS_ARCH_TYPES, VmArch
+lazy from sdcm.xcloud.api_client import CloudProviderType, ScyllaCloudAPIClient
+lazy from unit_tests.unit.nemesis.fake_cluster import FakeTester
+lazy from utils.build_system.create_test_release_jobs import JenkinsPipelines
+lazy from utils.build_system.throttle_categories import ThrottleCategory, ThrottleCategoryManager
+lazy from utils.get_supported_scylla_base_versions import UpgradeBaseVersion, fetch_official_supported_versions
 
 SUPPORTED_CLOUDS = (
     "aws",
@@ -191,8 +200,6 @@ SUPPORTED_CLOUDS = (
     "oci",
 )
 DEFAULT_CLOUD = SUPPORTED_CLOUDS[0]
-
-SCT_RUNNER_HOST = get_sct_runner_ip()
 
 LOGGER = setup_stdout_logger()
 
@@ -243,7 +250,17 @@ class SctLoader(unittest.TestLoader):
         return test_cases
 
 
-@click.group()
+class SctGroup(click.Group):
+    def parse_args(self, ctx, args):
+        # Click hides the subcommand's args from the group callback, so note `--help` while they are visible
+        own_args = (
+            args[: args.index("--")] if "--" in args else args
+        )  # after `--` it's a value, e.g. `ssh-cmd -- nodetool --help`
+        ctx.meta["help_requested"] = any(arg in ctx.help_option_names for arg in own_args)
+        return super().parse_args(ctx, args)
+
+
+@click.group(cls=SctGroup)
 @click.option(
     "--install-bash-completion",
     is_flag=True,
@@ -263,6 +280,8 @@ class SctLoader(unittest.TestLoader):
 @click.pass_context
 def cli(ctx):
     disable_loggers_during_startup()
+    if ctx.meta.get("help_requested"):  # `<cmd> --help` only prints usage, no credentials needed
+        return
     # Ugly way of filtering the few command that do not require OKTA verification
     if ctx.invoked_subcommand not in (
         "update-conf-docs",
@@ -286,49 +305,6 @@ def cli(ctx):
         )
 
         docker_hub_login(remoter=LOCALRUNNER)
-
-
-def _report_provision_error_to_argus(backend: str, exc: Exception):
-    """Report a provision-stage failure to Argus with TEST_ERROR status."""
-    test_config = get_test_config()
-    try:
-        params = SCTConfiguration()
-        test_id = params.get("test_id")
-        if test_id and test_id != "None":
-            test_config.set_test_id_only(test_id)
-        test_config.init_argus_client(params)
-    except Exception:  # noqa: BLE001
-        LOGGER.warning("Failed to initialize Argus client for error reporting", exc_info=True)
-        return
-
-    error_message = (
-        f"(TestFrameworkEvent Severity.CRITICAL) Failed to provision {backend} resources: {type(exc).__name__}: {exc}"
-    )
-    event_payload: RawEventPayload = {
-        "run_id": str(test_config.test_id()),
-        "severity": "CRITICAL",
-        "ts": time.time(),
-        "message": error_message,
-        "event_type": "TestFrameworkEvent",
-        "received_timestamp": None,
-        "nemesis_name": None,
-        "duration": None,
-        "node": None,
-        "target_node": None,
-        "known_issue": None,
-        "nemesis_status": None,
-    }
-
-    try:
-        test_config.argus_client().submit_event(event_payload)
-        LOGGER.info("Error event submitted to Argus successfully")
-    except Exception as argus_exc:  # noqa: BLE001
-        LOGGER.warning("Failed to submit error event to Argus: %s", argus_exc)
-
-    try:
-        test_config.argus_client().set_sct_run_status(TestStatus.TEST_ERROR)
-    except Exception:  # noqa: BLE001
-        LOGGER.warning("Failed to set TEST_ERROR status in Argus", exc_info=True)
 
 
 def _minicloud_backend(backend: str | None) -> str:
@@ -367,6 +343,7 @@ def start_minicloud(backend, config):
     # this command only needs the params values, and a config the full validation would
     # reject still deserves a container that matches it.
     params = SCTConfiguration()
+    resolve_minicloud_sizing(params)
     cfg = MinicloudConfig.from_env(params=params)
     manager = MinicloudManager(cfg)
     manager.keep_alive = True
@@ -382,6 +359,8 @@ def start_minicloud(backend, config):
         manager.prepare_gce_network()
 
     click.echo(f"Minicloud started (endpoint: http://localhost:{cfg.port}, region: {cfg.region})")
+    if backend in AZURE_BACKENDS:
+        click.echo(f"Azure TLS endpoint: {cfg.tls_endpoint}")
     click.echo(f"Logs: {cfg.log_file}")
 
 
@@ -535,18 +514,20 @@ def _report_provision_error_to_argus(
     params: "SCTConfiguration | None",
     test_config: object | None,
     backend: str,
+    what: str = "resources",
+    test_id: str | None = None,
 ) -> None:
     """Report a provisioning error to Argus.
 
     Handles scenarios where params or test_config may not be available yet
     (e.g., when init_and_verify_sct_config() itself fails).
+    `what` names the thing that failed to provision, e.g. "resources" or "SCT runner".
     """
     if test_config is None:
         test_config = get_test_config()
 
-    # Determine test_id: prefer params, fall back to environment variable
-    test_id = None
-    if params:
+    # Determine test_id: prefer the caller's, then params, then the environment variable
+    if (not test_id or test_id == "None") and params:
         test_id = params.get("test_id")
     if not test_id or test_id == "None":
         test_id = os.environ.get("SCT_TEST_ID")
@@ -576,7 +557,7 @@ def _report_provision_error_to_argus(
 
     # Create and submit error event to Argus
     error_message = (
-        f"(TestFrameworkEvent Severity.CRITICAL) Failed to provision {backend} resources: {type(exc).__name__}: {exc}"
+        f"(TestFrameworkEvent Severity.CRITICAL) Failed to provision {backend} {what}: {type(exc).__name__}: {exc}"
     )
     event_payload: RawEventPayload = {
         "run_id": str(test_id),
@@ -598,14 +579,6 @@ def _report_provision_error_to_argus(
         LOGGER.info("Error event submitted to Argus successfully")
     except Exception as argus_exc:  # noqa: BLE001
         LOGGER.warning("Failed to submit error event to Argus: %s", argus_exc)
-
-    # Submit events summary so the error appears in the Argus events tab
-    try:
-        events_summary = [EventsInfo(severity="CRITICAL", total_events=1, messages=[error_message])]
-        argus_client.submit_events(events_summary)
-        LOGGER.info("Events summary submitted to Argus successfully")
-    except Exception as summary_exc:  # noqa: BLE001
-        LOGGER.warning("Failed to submit events summary to Argus: %s", summary_exc)
 
     try:
         argus_client.set_sct_run_status(TestStatus.TEST_ERROR)
@@ -742,7 +715,10 @@ def clean_resources(ctx, post_behavior, user, billing_project, test_id, logdir, 
         except RuntimeError as exc:
             click.echo(f"ERROR: minicloud is not reachable — refusing to clean against a fresh/empty emulator: {exc}")
             sys.exit(1)
-        set_minicloud_endpoint_env(endpoint, os.environ["SCT_CLUSTER_BACKEND"])
+        cluster_backend = os.environ["SCT_CLUSTER_BACKEND"]
+        set_minicloud_endpoint_env(
+            endpoint, cluster_backend, ca_bundle=ca_bundle_for(MinicloudConfig.from_env(params=config), cluster_backend)
+        )
 
     if post_behavior:
         click.echo(f"Use {logdir} as a logdir")
@@ -1468,7 +1444,7 @@ def list_images(  # noqa: PLR0912, PLR0914
 @click.option(
     "-a",
     "--target-arch",
-    type=click.Choice(AwsArchType.__args__),
+    type=click.Choice(AWS_ARCH_TYPES),
     help="Target architecture (x86_64 or arm64). If not specified, uses same arch as source AMI.",
 )
 @click.option(
@@ -1952,6 +1928,9 @@ def lint_yamls(backend, exclude: str, include: str):
             raise ValueError(f'Include filter "{flt}" compiling failed with: {exc}') from exc
 
     original_env = {**os.environ}
+    # The workers are forked from this process. `SCTConfiguration` is a lazy import, so load its module
+    # here first: otherwise every worker imports the whole config stack on its own.
+    importlib.import_module(SCTConfiguration.__module__)
     process_pool = ProcessPoolExecutor(max_workers=5)
 
     features = []
@@ -2423,7 +2402,7 @@ def show_monitor(test_id, date_time, kill, cluster_name):
         click.echo(f"Monitoring stack for cluster {cluster} restored")
         table = Table("Service", "Container", "Link", show_lines=False)
         for docker in get_monitoring_stack_services(ports=containers_ports):
-            table.add_row(docker["service"], docker["name"], f"http://{SCT_RUNNER_HOST}:{docker['port']}")
+            table.add_row(docker["service"], docker["name"], f"http://{get_sct_runner_ip()}:{docker['port']}")
         click.echo(rich_table_to_string(table, title=f"Monitoring stack services for cluster {cluster}"))
         click.echo("")
         if kill:
@@ -2440,10 +2419,10 @@ def show_jepsen_results(test_id):
     if jepsen.restore_jepsen_data(test_id):
         click.secho(
             message=f"\nJepsen data restored, starting web server on "
-            f"http://{SCT_RUNNER_HOST}:{jepsen.jepsen_results_port}/",
+            f"http://{get_sct_runner_ip()}:{jepsen.jepsen_results_port}/",
             fg="green",
         )
-        detach = SCT_RUNNER_HOST != "127.0.0.1"
+        detach = get_sct_runner_ip() != "127.0.0.1"
         if not detach:
             click.secho(message="Press Ctrl-C to stop the server.", fg="green")
         click.echo("")
@@ -2749,8 +2728,12 @@ def collect_logs(test_id=None, logdir=None, backend=None, config_file=None):
         # is exported before Collector runs — in a fresh collect-logs process
         # SCT_MINICLOUD_ENDPOINT_URL alone is invisible to the AWS/GCE SDKs, so
         # collection would otherwise query the real cloud.
-        set_minicloud_endpoint_env(get_minicloud_endpoint(config), _minicloud_backend(backend))
         minicloud_config = MinicloudConfig.from_env(params=config)
+        set_minicloud_endpoint_env(
+            get_minicloud_endpoint(config),
+            _minicloud_backend(backend),
+            ca_bundle=ca_bundle_for(minicloud_config, _minicloud_backend(backend)),
+        )
         # Write into the run's own logdir — the one Collector globs — not
         # get_test_config().logdir(), which in this fresh process is a brand-new
         # timestamped dir that Collector never looks at, so everything landed there was
@@ -2764,7 +2747,10 @@ def collect_logs(test_id=None, logdir=None, backend=None, config_file=None):
         # Collect only — never ensure_minicloud_ready() here: its auto-start does
         # `docker rm -f` on a crashed container, destroying the very evidence
         # (exit code, container logs) this command exists to collect.
-        collect_minicloud_logs(minicloud_logdir, container_name=minicloud_config.container_name)
+        if minicloud_config.native:
+            collect_native_minicloud_log(minicloud_logdir, minicloud_config.native_log_file)
+        else:
+            collect_minicloud_logs(minicloud_logdir, container_name=minicloud_config.container_name)
         # The guests' serial consoles: the only record of a node SCT could never reach,
         # and the emulator keeps them after the instance is gone.
         collect_minicloud_guest_serial_logs(minicloud_logdir, state_dir=minicloud_config.state_dir)
@@ -2835,9 +2821,6 @@ def store_logs_in_argus(
                 else:
                     LOGGER.info("Skipping %s because it has been already sent to argus.", file_name)
         argus_client.submit_sct_logs(log_links)
-
-        if not argus_client.get_run().get("events"):
-            argus_offline_collect_events(client=argus_client)
     except Exception:
         LOGGER.error("Error saving logs to argus", exc_info=True)
 
@@ -2933,6 +2916,10 @@ def create_manager_test_release_jobs(branch, username, password, sct_branch, sct
         f"{server.base_sct_dir}/jenkins-pipelines/manager",
         create_freestyle_jobs=triggers,
         template_context={"release_version": get_latest_scylla_release(product="scylla-enterprise")},
+        # Name jobs exactly after their jenkinsfile, like the manager-master folder and
+        # scylla-pkg's manager-triggers_file.yaml expect; the default "-test" suffix would
+        # leave manager-build unable to find the SCT jobs in the release folder.
+        job_name_suffix="",
     )
     server.raise_on_failures()
 
@@ -2991,12 +2978,13 @@ def create_nemesis_yaml(diff):
 
 @cli.command("create-nemesis-pipelines")
 @click.option("--base-job", default=None, type=str)
-@click.option("--backend", default=NemesisJobGenerator.BACKEND_TO_REGION.keys(), multiple=True)
+@click.option("--backend", multiple=True, help="Backends to generate for  [default: all known backends]")
 @click.option("--diff/--no-diff", default=True)
 def create_nemesis_pipelines(base_job: str, backend: list[str], diff: bool):
     error_carrier = ErrorCarrier() if diff else None
     file_opener = partial(OpenWithDiff, error_carrier=error_carrier) if diff else open
 
+    backend = backend or list(NemesisJobGenerator.BACKEND_TO_REGION)
     gen = NemesisJobGenerator(base_job=base_job, backends=backend, base_dir="", file_opener=file_opener)
     gen.render_base_job_config()
     gen.create_test_cases_from_template()
@@ -3083,6 +3071,8 @@ def configure_jenkins_throttle(username, password, dry_run, suffix):
 def prepare_regions(cloud_provider, regions):
     add_file_logger()
     regions = regions or get_all_regions(cloud_provider)
+    if cloud_provider in ("aws", "gce", "oci") and not is_minicloud_active():
+        get_builder_ssh_sources()
 
     for region in regions:
         if cloud_provider == "aws":
@@ -3096,6 +3086,37 @@ def prepare_regions(cloud_provider, regions):
         else:
             raise Exception(f"Unsupported Cloud provider: `{cloud_provider}")
         region.configure()
+
+
+@cli.command(
+    "prepare-global-resources",
+    help="Configure the resources SCT needs once, not per region or per cloud (safe to re-run)",
+)
+@click.option("--coredump-region", default="us-east1", show_default=True, help="Coredump bucket region, on creation")
+@click.option(
+    "--coredump-coldline-after-days",
+    default=14,
+    type=click.IntRange(min=1),
+    show_default=True,
+    help="Move coredumps to Coldline after this many days; most downloads happen before, when Standard has no fee",
+)
+@click.option(
+    "--coredump-retention-days",
+    default=90,
+    # a lower value deletes existing coredumps for good, and saves nothing: Coldline bills 90 days anyway
+    type=click.IntRange(min=90),
+    show_default=True,
+    help="Delete coredumps after this many days; Coldline bills 90 days anyway, so less saves nothing",
+)
+def prepare_global_resources(coredump_region, coredump_coldline_after_days, coredump_retention_days):
+    if coredump_coldline_after_days >= coredump_retention_days:
+        raise click.BadParameter("must be below --coredump-retention-days", param_hint="--coredump-coldline-after-days")
+    add_file_logger()
+    configure_coredump_bucket(
+        region=coredump_region,
+        coldline_after_days=coredump_coldline_after_days,
+        retention_days=coredump_retention_days,
+    )
 
 
 @cli.command("spot-placement-scores", help="Show AWS spot placement scores for instance types across regions/AZs")
@@ -3179,11 +3200,9 @@ def configure_oci_peering(regions):
 
 @cli.command(
     "create-runner-image",
-    help=f"Create an SCT runner image in the selected cloud region."
-    f" If the requested region is not a source region"
-    f" (aws: {AwsSctRunner.SOURCE_IMAGE_REGION}, gce: {GceSctRunner.SOURCE_IMAGE_REGION},"
-    f" azure: {AzureSctRunner.SOURCE_IMAGE_REGION}, oci: {OciSctRunner.SOURCE_IMAGE_REGION}) the image will be first created in the"
-    f" source region and then copied to the chosen one.",
+    help="Create an SCT runner image in the selected cloud region."
+    " If the requested region is not the cloud's source region (SOURCE_IMAGE_REGION in sdcm/sct_runner.py)"
+    " the image will be first created in the source region and then copied to the chosen one.",
 )
 @cloud_provider_option
 @click.option("-r", "--region", required=True, type=CloudRegion(), help="Cloud region")
@@ -3200,6 +3219,36 @@ def create_runner_image(cloud_provider, region, availability_zone):
         cloud_provider=cloud_provider, region_name=region, availability_zone=availability_zone, params=sct_config
     )
     sct_runner.create_image()
+
+
+SCT_RUNNER_SSH_ATTEMPTS = 3
+
+
+def _verify_runner_ssh(remoter, host: str) -> None:
+    """Check that a new SCT runner accepts SSH.
+
+    Only a failed login is retried: it was seen to fail once right after a successful one.
+    Any other failure is final. An unreachable runner has already used the whole connect timeout,
+    and the 'Create SCT Runner' stage must keep time to report the failure to Argus.
+    """
+    for attempt in range(1, SCT_RUNNER_SSH_ATTEMPTS + 1):
+        try:
+            # One connect attempt: no retries and no reconnect inside the remoter
+            remoter.run("true", timeout=200, verbose=False, retry=0, new_session=True)
+            return
+        except Exception as exc:
+            # The remoter wraps the SSH error: RetryableNetworkException -> FailedToRunCommand -> SSH error
+            cause = getattr(exc, "original", exc)
+            cause = getattr(cause, "exception", cause)
+            detail = f"{type(cause).__name__}: {cause}" if str(cause) else type(cause).__name__
+            login_failed = isinstance(cause, (SSH2AuthenticationError, AuthenticationException))
+            if login_failed:
+                # ssh2-python raises AuthenticationError with no message, so name the failure here
+                detail = f"the runner refused the SSH key ({detail})"
+            if not login_failed or attempt == SCT_RUNNER_SSH_ATTEMPTS:
+                raise RuntimeError(f"Unable to SSH to the SCT runner at {host}: {detail}") from exc
+            LOGGER.warning("SSH login to the SCT runner at %s failed, retrying in 30s: %s", host, detail)
+            time.sleep(30)
 
 
 @cli.command("create-runner-instance", help="Create an SCT runner instance in the selected cloud region")
@@ -3240,43 +3289,43 @@ def create_runner_instance(
     sct_runner_ip_path.unlink(missing_ok=True)
 
     os.environ.setdefault("SCT_CLUSTER_BACKEND", cloud_provider)
-    sct_config = SCTConfiguration()
-    sct_runner = get_sct_runner(
-        cloud_provider=cloud_provider, region_name=region, availability_zone=availability_zone, params=sct_config
-    )
-
-    instance_type = instance_type or sct_config.get("instance_type_runner")
-    root_disk_size_gb = root_disk_size_gb or sct_config.get("root_disk_size_runner")
-    test_name = test_name or test_id
-
-    instance = sct_runner.create_instance(
-        instance_type=instance_type,
-        root_disk_size_gb=root_disk_size_gb,
-        test_id=test_id,
-        test_name=test_name,
-        test_duration=duration,
-        restore_monitor=restore_monitor,
-        restored_test_id=restored_test_id,
-        address_pool=address_pool,
-    )
-    if not instance:
-        sys.exit(1)
-
-    LOGGER.info("Verifying SSH connectivity...")
-    runner_public_ip = sct_runner.get_instance_public_ip(instance=instance)
-    remoter = sct_runner.get_remoter(host=runner_public_ip, connect_timeout=240)
-
-    @retrying(n=3, sleep_time=30, message=f"Retrying SSH connection to {runner_public_ip}")
-    def verify_ssh():
-        assert remoter.run("true", timeout=200, verbose=False, ignore_status=True).ok
-
+    sct_config = None
     try:
-        verify_ssh()
+        sct_config = SCTConfiguration()
+        sct_runner = get_sct_runner(
+            cloud_provider=cloud_provider, region_name=region, availability_zone=availability_zone, params=sct_config
+        )
+
+        instance_type = instance_type or sct_config.get("instance_type_runner")
+        root_disk_size_gb = root_disk_size_gb or sct_config.get("root_disk_size_runner")
+        test_name = test_name or test_id
+
+        instance = sct_runner.create_instance(
+            instance_type=instance_type,
+            root_disk_size_gb=root_disk_size_gb,
+            test_id=test_id,
+            test_name=test_name,
+            test_duration=duration,
+            restore_monitor=restore_monitor,
+            restored_test_id=restored_test_id,
+            address_pool=address_pool,
+        )
+        if not instance:
+            raise RuntimeError(f"SCT runner image was not found in {region}")
+
+        LOGGER.info("Verifying SSH connectivity...")
+        runner_public_ip = sct_runner.get_instance_public_ip(instance=instance)
+        remoter = sct_runner.get_remoter(host=runner_public_ip, connect_timeout=240)
+        _verify_runner_ssh(remoter=remoter, host=runner_public_ip)
         LOGGER.info("Successfully connected the SCT Runner. Public IP: %s", runner_public_ip)
         with sct_runner_ip_path.open(mode="w", encoding="utf-8") as sct_runner_ip_file:
             sct_runner_ip_file.write(runner_public_ip)
-    except Exception:  # noqa: BLE001
-        LOGGER.error("Unable to SSH to %s! Exiting...", runner_public_ip)
+    except Exception as exc:
+        LOGGER.error("Unable to create the SCT runner - aborting the test...", exc_info=True)
+        # The test's events device does not exist yet, so without this the run fails in Argus with no events.
+        _report_provision_error_to_argus(
+            exc, params=sct_config, test_config=None, backend=cloud_provider, what="SCT runner", test_id=test_id
+        )
         sys.exit(1)
 
 
@@ -3366,11 +3415,15 @@ def clean_runner_instances(runner_ip, test_status, backend, user, billing_projec
 def configure_jenkins_builders(cloud_provider, regions):
     add_file_logger()
     logging.basicConfig(level=logging.INFO)
+    if cloud_provider in ("aws", "gce", "oci"):
+        get_builder_ssh_sources()
 
     match cloud_provider:
         case "aws":
-            AwsCiBuilder(AwsRegion("eu-west-1")).configure_auto_scaling_group()
-            AwsFipsCiBuilder(AwsRegion("us-east-1")).configure_auto_scaling_group()
+            if not regions or "eu-west-1" in regions:
+                AwsCiBuilder(AwsRegion("eu-west-1")).configure_auto_scaling_group()
+            if not regions or "us-east-1" in regions:
+                AwsFipsCiBuilder(AwsRegion("us-east-1")).configure_auto_scaling_group()
             AwsBuilder.configure_in_all_region(regions=regions)
         case "gce":
             GceBuilder.configure_in_all_region(regions=regions)
@@ -3378,6 +3431,24 @@ def configure_jenkins_builders(cloud_provider, regions):
             OciBuilder.configure_in_all_region(regions=regions)
         case "azure":
             raise NotImplementedError("configure_jenkins_builders doesn't support Azure yet")
+
+
+@cli.command(
+    "check-jenkins-builder-labels",
+    help="Fail if a builder label in vars/getJenkinsLabels.groovy has no Jenkins node or cloud to serve it",
+)
+@click.option(
+    "--groovy-file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="getJenkinsLabels.groovy to check (default: this checkout's), e.g. one exported from a release branch",
+)
+def check_jenkins_builder_labels(groovy_file):
+    add_file_logger()
+    groovy_file = groovy_file or GROOVY_LABELS_FILE
+    if missing := unserved_labels(builder_labels(groovy_file.read_text())):
+        click.secho("Labels with no Jenkins node or cloud:\n  " + "\n  ".join(missing), fg="red")
+        sys.exit(1)
+    click.secho("Every builder label has a Jenkins node or cloud", fg="green")
 
 
 @cli.command("nemesis-list", help="get the list of select disrupt function for SisyphusMonkey")
@@ -3412,7 +3483,7 @@ def get_nemesis_list(backend, config):
     tester.params = SCTConfiguration()
     sisyphus_nemesis = SisyphusMonkey(tester, None)
 
-    collected_disrupt_methods_names = [disrupt.__name__ for disrupt in sisyphus_nemesis.disruptions_list]
+    collected_disrupt_methods_names = [disrupt.__class__.__name__ for disrupt in sisyphus_nemesis.disruptions_list]
 
     click.secho(f"config files used: {pprint.pformat(tester.params.get('config_files'))}\n\n", fg="green")
     click.secho(pprint.pformat(collected_disrupt_methods_names), fg="green")
@@ -3451,6 +3522,36 @@ def create_argus_test_run():
             LOGGER.info("Initialized Argus TestRun with test id %s", argus_client.run_id)
     except ArgusClientError:
         LOGGER.error("Failed to submit data to Argus", exc_info=True)
+
+
+@cli.command("spot-retry-decision", help="Decide whether a failed attempt lost to a spot reclaim is retried.")
+@click.option("--attempt", type=int, required=True, help="1-based number of the attempt that just failed")
+def spot_retry_decision(attempt):
+    """Print `SPOT_RETRY_DECISION=<stop|spot|on_demand>` for the run in SCT_TEST_ID.
+
+    Any error answers `stop`: a retry must never happen without evidence of a reclaim.
+    """
+    add_file_logger()
+    decision = spot_retry.STOP
+    try:
+        params = SCTConfiguration()
+        policy = params.get("spot_termination_retry") or []
+        if policy and params.get("test_id"):
+            test_config = get_test_config()
+            test_config.set_test_id_only(params.get("test_id"))
+            test_config.init_argus_client(params)
+            argus_client = test_config.argus_client()
+            if isinstance(argus_client, ReplayOnlyArgusSCTClient):
+                LOGGER.warning("Argus is not reachable from here (replay-only client), cannot see the run's events")
+            else:
+                next_provision = spot_retry.decide(policy, attempt, spot_retry.fetch_run_events(argus_client))
+                if next_provision != spot_retry.STOP:
+                    argus_client.set_sct_run_status(spot_retry.RETRIED_RUN_STATUS)
+                decision = next_provision
+    except Exception:  # noqa: BLE001
+        LOGGER.error("Could not decide on a spot retry, not retrying", exc_info=True)
+    LOGGER.info("Spot retry decision after attempt %s: %s", attempt, decision)
+    click.echo(f"{spot_retry.DECISION_MARKER}{decision}")
 
 
 @cli.command("finish-argus-test-run", help="Finish argus test run if it is not finished by SCT.")
@@ -3627,7 +3728,7 @@ def hdr_investigate(
 
     Usage example:
        hydra hdr-investigate --stress-operation READ --throttled-load true --test-id 8732ecb1-7e1f-44e7-b109-6d789b15f4b5
-       --start-time \"2025-09-14\\ 20:45:18\" --duration-from-start-min 30
+       --start-time \\"2025-09-14\\ 20:45:18\\" --duration-from-start-min 30
     """
     stress_operation = stress_operation.upper()
 
@@ -3688,10 +3789,18 @@ def hdr_investigate(
     default=None,
     type=str,
     help="Scylla version (e.g., master:latest, 2024.2.5-0.20250221.xxx-1). "
-    "If not provided, resolved automatically from image params",
+    "Several versions, separated by commas or spaces, trigger the matrix once per version "
+    "and wait for all of them together. If not provided, resolved automatically from image params; "
+    "a matrix with supported_versions_only runs the latest release of every supported version",
 )
 @click.option("--job-folder", default=None, type=str, help="Override auto-detected Jenkins job folder")
-@click.option("--labels-selector", default=None, type=str, help="Comma-separated labels to filter jobs (AND logic)")
+@click.option(
+    "--labels-selector",
+    default=None,
+    type=str,
+    help="Comma-separated labels to filter jobs (AND logic). "
+    "An item may list alternatives separated by '/', of which a job needs any",
+)
 @click.option(
     "--backend",
     default=None,
@@ -3718,6 +3827,12 @@ def hdr_investigate(
     default=None,
     type=click.Choice(["spot", "on_demand", "spot_fleet"]),
     help="Override provision type",
+)
+@click.option(
+    "--post-behavior-db-nodes",
+    default=None,
+    type=click.Choice(["destroy", "keep", "keep-on-failure"]),
+    help="Override what the triggered jobs do with their DB nodes at the end",
 )
 @click.option(
     "--scylla-ami-id",
@@ -3756,6 +3871,12 @@ def hdr_investigate(
     help="Scylla repo URL for rolling-upgrade jobs (RPM .repo or DEB .list). Overrides per-job template values.",
 )
 @click.option(
+    "--scylla-doctor-full-tarball-url",
+    default=None,
+    type=str,
+    help="Scylla Doctor full-edition tarball URL, passed to all triggered jobs (for scylla-doctor gating)",
+)
+@click.option(
     "--base-versions",
     default=None,
     type=str,
@@ -3781,7 +3902,18 @@ def hdr_investigate(
 @click.option("--requested-by-user", default=None, type=str, help="User requesting the run")
 @click.option("--billing-project", default=None, type=str, help="Billing project for resource tagging")
 @click.option(
-    "--email-recipients", default=None, type=str, help="Comma-separated email recipients for wait-mode results report"
+    "--email-recipients",
+    default=None,
+    type=str,
+    help="Comma-separated email recipients for wait-mode results report. "
+    "Default: the matrix email_recipients, or qa@scylladb.com when the matrix sets none",
+)
+@click.option(
+    "--report-dir",
+    default=None,
+    type=str,
+    help="Save the wait-mode report (trigger-matrix-report.html) and its one-line summary "
+    "(trigger-matrix-summary.txt) into this directory",
 )
 def trigger_matrix_cmd(  # noqa: PLR0912, PLR0913
     matrix,
@@ -3794,12 +3926,14 @@ def trigger_matrix_cmd(  # noqa: PLR0912, PLR0913
     region,
     availability_zone,
     provision_type,
+    post_behavior_db_nodes,
     scylla_ami_id,
     gce_image_db,
     azure_image_db,
     oci_image_db,
     unified_package,
     new_scylla_repo,
+    scylla_doctor_full_tarball_url,
     base_versions,
     version_resolution,
     dry_run,
@@ -3807,8 +3941,24 @@ def trigger_matrix_cmd(  # noqa: PLR0912, PLR0913
     requested_by_user,
     billing_project,
     email_recipients,
+    report_dir,
 ):
     add_file_logger()
+
+    try:
+        supported_versions_only = load_matrix_config(matrix).supported_versions_only
+        has_build_source = any(
+            [scylla_ami_id, gce_image_db, azure_image_db, oci_image_db, unified_package, new_scylla_repo]
+        )
+        if supported_versions_only and not has_build_source:
+            if not scylla_version:
+                click.echo("No --scylla-version given: running every supported version")
+            # Bare lines ("2026.3") become their latest release, not the branch's nightly build
+            scylla_version = ",".join(supported_only_versions(scylla_version or "", region=region))
+            click.echo(f"Supported versions to run: {scylla_version}")
+    except Exception as exc:  # noqa: BLE001
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(1)
 
     # Resolve scylla_version: from image tags, or from partial version via AMI lookup
     version_from_image = False
@@ -3848,17 +3998,27 @@ def trigger_matrix_cmd(  # noqa: PLR0912, PLR0913
     # aws-strict stamps on every job. Each backend still resolves its own build later on,
     # according to the matrix' version_resolution strategy.
     # Skip if version was already resolved from image tags — that's already the real version.
-    original_version = scylla_version
-    if scylla_version and not version_from_image:
-        try:
-            scylla_version = resolve_to_full_version(scylla_version, region=region)
-            click.echo(f"Using full version: {scylla_version}")
-        except Exception as exc:  # noqa: BLE001
-            if version_resolution == "aws-strict":
-                click.echo(f"Error resolving full version: {exc}", err=True)
-                sys.exit(1)
-            click.echo(f"Warning: {exc}")
-            click.echo(f"Leaving '{original_version}' unresolved — each backend resolves its own build")
+    versions = []
+    requested_versions = re.split(r"[,\s]+", scylla_version.strip()) if scylla_version else [""]
+    try:
+        if supported_versions_only and version_from_image:
+            check_only_supported_versions(requested_versions)
+    except Exception as exc:  # noqa: BLE001
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(1)
+    for original_version in requested_versions:
+        full_version = original_version
+        if original_version and not version_from_image:
+            try:
+                full_version = resolve_to_full_version(original_version, region=region)
+                click.echo(f"Using full version: {full_version}")
+            except Exception as exc:  # noqa: BLE001
+                if version_resolution == "aws-strict":
+                    click.echo(f"Error resolving full version: {exc}", err=True)
+                    sys.exit(1)
+                click.echo(f"Warning: {exc}")
+                click.echo(f"Leaving '{original_version}' unresolved — each backend resolves its own build")
+        versions.append((full_version, original_version))
 
     # Detect image architecture for arch-aware job filtering
     image_arch = None
@@ -3887,6 +4047,8 @@ def trigger_matrix_cmd(  # noqa: PLR0912, PLR0913
         overrides["availability_zone"] = availability_zone
     if provision_type:
         overrides["provision_type"] = provision_type
+    if post_behavior_db_nodes:
+        overrides["post_behavior_db_nodes"] = post_behavior_db_nodes
     if requested_by_user:
         overrides["requested_by_user"] = requested_by_user
     if billing_project:
@@ -3895,6 +4057,8 @@ def trigger_matrix_cmd(  # noqa: PLR0912, PLR0913
         overrides["unified_package"] = unified_package
     if new_scylla_repo:
         overrides["new_scylla_repo"] = new_scylla_repo
+    if scylla_doctor_full_tarball_url:
+        overrides["scylla_doctor_full_tarball_url"] = scylla_doctor_full_tarball_url
     if base_versions:
         overrides["base_versions"] = base_versions
     if use_job_throttling is not None:
@@ -3903,8 +4067,7 @@ def trigger_matrix_cmd(  # noqa: PLR0912, PLR0913
     try:
         results = run_trigger_matrix(
             matrix_file=matrix,
-            scylla_version=scylla_version or "",
-            filter_version=original_version,
+            versions=versions,
             job_folder=job_folder,
             labels_selector=labels_selector,
             backend=backend,
@@ -3913,6 +4076,7 @@ def trigger_matrix_cmd(  # noqa: PLR0912, PLR0913
             email_recipients=email_recipients.split(",") if email_recipients else None,
             image_arch=image_arch,
             version_resolution=version_resolution,
+            report_dir=report_dir,
             **overrides,
         )
     except Exception as exc:  # noqa: BLE001

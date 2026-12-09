@@ -14,12 +14,11 @@
 import pytest
 
 import sdcm.sct_events.setup as events_setup
-from sdcm.sct_events.loaders import CassandraStressLogEvent
-from sdcm.sct_events.database import DatabaseLogEvent
-from sdcm.sct_events.setup import enable_default_filters
 from sdcm.sct_config import SCTConfiguration
+from sdcm.sct_events.database import DatabaseLogEvent
+from sdcm.sct_events.loaders import CassandraStressLogEvent
+from sdcm.sct_events.setup import enable_default_filters
 from sdcm.utils.context_managers import environment
-
 from unit_tests.lib.real_events import RealEventsTest
 
 
@@ -132,7 +131,8 @@ class TestSctEventsGceBindRaceFilter(RealEventsTest):
     @pytest.mark.integration
     def test_default_filters_gce_first_boot_bind_race(self, monkeypatch):
         """SCT-545/SCT-411: on the GCE backend, first-boot posix_listen EADDRNOTAVAIL races should
-        be downgraded to WARNING, so they don't fail otherwise-passing runs."""
+        be downgraded to WARNING, so they don't fail otherwise-passing runs.
+        """
         monkeypatch.setattr(events_setup, "SkipPerIssues", lambda *args, **kwargs: True)
 
         with environment(SCT_CLUSTER_BACKEND="gce"):

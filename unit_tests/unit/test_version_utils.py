@@ -2,34 +2,34 @@ from __future__ import absolute_import
 
 import os
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 import sdcm
 from sdcm.utils.version_utils import (
+    ARGUS_VERSION_RE,
+    SCYLLA_VERSION_GROUPED_RE,
+    VERSION_NOT_FOUND_ERROR,
+    ComparableScyllaOperatorVersion,
+    ComparableScyllaVersion,
+    FullVersionTag,
+    MethodVersionNotFound,
+    RepositoryDetails,
+    ScyllaFileType,
     assume_version,
     get_all_versions,
     get_branch_version,
     get_branch_version_for_multiple_repositories,
     get_gemini_version,
     get_git_tag_from_helm_chart_version,
-    get_scylla_urls_from_repository,
-    is_enterprise,
-    scylla_versions,
-    ComparableScyllaOperatorVersion,
-    ComparableScyllaVersion,
-    MethodVersionNotFound,
-    RepositoryDetails,
-    ScyllaFileType,
-    SCYLLA_VERSION_GROUPED_RE,
-    ARGUS_VERSION_RE,
-    VERSION_NOT_FOUND_ERROR,
     get_scylla_docker_repo_from_version,
+    get_scylla_urls_from_repository,
     get_specific_tag_of_docker_image,
-    parse_scylla_version_tag,
-    FullVersionTag,
+    is_enterprise,
     latest_unified_package,
+    parse_scylla_version_tag,
+    scylla_versions,
 )
 
 BASE_S3_DOWNLOAD_URL = "https://s3.amazonaws.com/downloads.scylladb.com"
@@ -246,11 +246,11 @@ class ClassWithVersiondMethods:
         return "any 4.3.x and lower"
 
     @scylla_versions(("4.4.rc1", "4.4.rc1"), ("4.4.rc4", "4.5"))
-    def oss_method(self):
+    def oss_method(self):  # noqa: F811
         return "all 4.4 and 4.5 except 4.4.rc2 and 4.4.rc3"
 
     @scylla_versions(("4.6.rc1", None))
-    def oss_method(self):
+    def oss_method(self):  # noqa: F811
         return "4.6.rc1 and higher"
 
     @scylla_versions((None, "2019.1"))
@@ -258,11 +258,11 @@ class ClassWithVersiondMethods:
         return "any 2019.1.x and lower"
 
     @scylla_versions(("2020.1.rc1", "2020.1.rc1"), ("2020.1.rc4", "2021.1"))
-    def es_method(self):
+    def es_method(self):  # noqa: F811
         return "all 2020.1 and 2021.1 except 2020.1.rc2 and 2020.1.rc3"
 
     @scylla_versions(("2022.1.rc1", None))
-    def es_method(self):
+    def es_method(self):  # noqa: F811
         return "2022.1.rc1 and higher"
 
     @scylla_versions((None, "4.3"), (None, "2019.1"))
@@ -270,11 +270,11 @@ class ClassWithVersiondMethods:
         return "any 4.3.x and lower, any 2019.1.x and lower"
 
     @scylla_versions(("4.4.rc1", "4.4.rc1"), ("4.4.rc4", "4.5"), ("2020.1.rc1", "2020.1.rc1"), ("2020.1.rc4", "2021.1"))
-    def mixed_method(self):
+    def mixed_method(self):  # noqa: F811
         return "all 4.4, 4.5, 2020.1 and 2021.1 except 4.4.rc2, 4.4.rc3, 2020.1.rc2 and 2020.1.rc3"
 
     @scylla_versions(("4.6.rc1", None), ("2022.1.rc1", None))
-    def mixed_method(self):
+    def mixed_method(self):  # noqa: F811
         return "4.6.rc1 and higher, 2022.1.rc1 and higher"
 
     @scylla_versions(("4.6.rc1", None))

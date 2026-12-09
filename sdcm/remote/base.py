@@ -11,37 +11,31 @@
 #
 # Copyright (c) 2020 ScyllaDB
 
-from typing import Optional, List, Callable
-from abc import abstractmethod, ABCMeta
-from datetime import datetime
-import shlex
 import logging
-import re
 import os
+import re
+import shlex
 import subprocess
+from abc import ABCMeta, abstractmethod
+from datetime import datetime
 from textwrap import dedent
+from typing import Callable, List, Optional
 
-from invoke.watchers import StreamWatcher, Responder
-from invoke.runners import Result
 from fabric import Connection
+from invoke.runners import Result
+from invoke.watchers import Responder, StreamWatcher
 
 
 class OutputCheckError(Exception):
-    """
-    Remote command output check failed.
-    """
+    """Remote command output check failed."""
 
 
 class SSHConnectTimeoutError(Exception):
-    """
-    Remote command output check failed.
-    """
+    """Remote command output check failed."""
 
 
 class RetryableNetworkException(Exception):
-    """
-    SSH protocol exception that can be safely retried
-    """
+    """SSH protocol exception that can be safely retried"""
 
     def __init__(self, *args, original):
         self.original = original
@@ -71,6 +65,8 @@ class RetryMixin:
 
 class CommandRunner(metaclass=ABCMeta):
     _connection = None
+    # Why the last is_up() call returned False, for the caller's error message
+    last_is_up_error: Exception | None = None
 
     def __init__(self, hostname: str, user: str = "root", password: str = None):
         self.hostname = hostname
@@ -89,16 +85,12 @@ class CommandRunner(metaclass=ABCMeta):
         pass
 
     def get_init_arguments(self) -> dict:
-        """
-        Return instance parameters required to rebuild instance
-        """
+        """Return instance parameters required to rebuild instance"""
         return {"hostname": self.hostname, "user": self.user, "password": self.password}
 
     @abstractmethod
     def is_up(self, timeout: Optional[float] = None) -> bool:
-        """
-        Return instance parameters required to rebuild instance
-        """
+        """Return instance parameters required to rebuild instance"""
 
     def stop(self):
         """
@@ -214,6 +206,20 @@ class CommandRunner(metaclass=ABCMeta):
             if exception_str in err_str:
                 return True
         return False
+
+    @classmethod
+    def _is_copy_error_retryable(cls, err_str: str) -> bool:
+        """Check that a failed file copy (rsync/scp) can be safely retried.
+
+        A copy is idempotent, so unlike a command it can also be retried when sshd refused or dropped the connection
+        before the session started. sshd can refuse new connections for some seconds, e.g. during log collection
+        or while it restarts.
+        """
+        return cls._is_error_retryable(err_str) or bool(
+            re.search(
+                r"kex_exchange_identification|Connection (closed|reset) by \S+ port \d+|Connection refused", err_str
+            )
+        )
 
     @staticmethod
     def _scp_remote_escape(filename: str) -> str:

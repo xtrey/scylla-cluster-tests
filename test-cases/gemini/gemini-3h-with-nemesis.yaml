@@ -6,14 +6,14 @@ test_metadata:
     set (excluding ENOSPC and node-isolation disruptions) to validate consistency
     under chaos.
   test_type: gemini
-  tier: tier1
+  tier: release
   duration_class: short
   supported_backends:
     - aws
   stress_tools:
     - gemini
   workload: mixed
-  team_ownership: qa-tools
+  team_ownership: scylladb/testing-infrastructure
 n_db_nodes: 6
 n_test_oracle_db_nodes: 1
 n_loaders: 1
@@ -39,3 +39,6 @@ gemini_cmd: |
 gemini_log_cql_statements: true
 
 db_type: mixed_scylla
+
+grafana_screenshot_panels:
+  - dashboard_title: "Gemini"

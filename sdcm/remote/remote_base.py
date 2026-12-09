@@ -11,24 +11,26 @@
 #
 # Copyright (c) 2020 ScyllaDB
 
-from abc import abstractmethod
-from typing import Type, Tuple, List, Optional
-from shlex import quote
 import glob
 import os
 import shutil
 import tempfile
-import time
 import threading
+import time
+import uuid
 import weakref
-from path import Path
+from abc import abstractmethod
+from shlex import quote
+from typing import List, Optional, Tuple, Type
 
-from invoke.watchers import StreamWatcher
+from invoke.exceptions import Failure, UnexpectedExit
 from invoke.runners import Result
+from invoke.watchers import StreamWatcher
+from path import Path
 
 from sdcm.utils.decorators import retrying
 
-from .base import RetryableNetworkException, CommandRunner, RetryMixin
+from .base import CommandRunner, RetryableNetworkException, RetryMixin
 from .local_cmd_runner import LocalCmdRunner
 
 
@@ -69,6 +71,10 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
         proxy_password: str = None,
         proxy_key: str = None,
     ):
+        # Key of this remoter's connections in `connection_thread_map`. Not `id(self)`: CPython reuses the
+        # id of a garbage-collected remoter, and a new remoter would pick up its connection to another host
+        # from any thread that still holds it. Set first, so `__del__` -> `stop()` works if `__init__` fails.
+        self._connection_key = uuid.uuid4().hex
         if port is not None:
             self.port = port
         if connect_timeout is not None:
@@ -106,11 +112,11 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
         Map connection to current thread.
         If there is no such thread, create it.
         """
-        connection = getattr(self.connection_thread_map, str(id(self)), None)
+        connection = getattr(self.connection_thread_map, self._connection_key, None)
         if connection is None:
             connection = self._create_connection()
             self._track_connection(connection)
-            setattr(self.connection_thread_map, str(id(self)), connection)
+            setattr(self.connection_thread_map, self._connection_key, connection)
             self._bind_generation_to_connection(connection)
         return connection
 
@@ -119,9 +125,7 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
         return cls.exception_retryable
 
     def get_init_arguments(self) -> dict:
-        """
-        Return instance parameters required to rebuild instance
-        """
+        """Return instance parameters required to rebuild instance"""
         return {
             "hostname": self.hostname,
             "user": self.user,
@@ -141,9 +145,7 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
 
     @classmethod
     def create_remoter(cls, *args, **kwargs) -> "RemoteCmdRunnerBase":
-        """
-        Use this function to create remote runner of the default type
-        """
+        """Use this function to create remote runner of the default type"""
         if cls.default_remoter_class is None:
             raise RuntimeError("Can't create remoter, no default remoter class found")
         return cls.default_remoter_class(*args, **kwargs)
@@ -173,9 +175,6 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
 
     def stop(self):
         self._close_connection()
-        # Clean up connection from thread map to prevent id() reuse issues
-        # When a remoter is garbage collected, Python may reuse its id() for a new object.
-        # Without cleanup, the new object would inherit the stale connection.
         self._remove_connection_from_thread_map()
 
     def abort_running_commands(self):
@@ -198,15 +197,13 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
             self._abortable_connections.add(connection)
 
     def _remove_connection_from_thread_map(self):
-        """Remove connection from thread map to prevent stale connection reuse when id() is recycled."""
-        key = str(id(self))
-        if hasattr(self.connection_thread_map, key):
-            delattr(self.connection_thread_map, key)
+        """Remove this thread's connection from the thread map, so the closed connection isn't kept alive."""
+        if hasattr(self.connection_thread_map, self._connection_key):
+            delattr(self.connection_thread_map, self._connection_key)
 
     def _close_connection(self):
         # Get connection directly from thread map without triggering recreation via self.connection property
-        key = str(id(self))
-        connection = getattr(self.connection_thread_map, key, None)
+        connection = getattr(self.connection_thread_map, self._connection_key, None)
         if connection:
             connection.close()
 
@@ -238,7 +235,8 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
     def is_up(self, timeout: float = 30):
         pass
 
-    @retrying(n=3, sleep_time=5, allowed_exceptions=(RetryableNetworkException,))
+    # Retry for at least ~30s: sshd was seen refusing new connections for up to ~26s during log collection
+    @retrying(n=4, sleep_time=10, allowed_exceptions=(RetryableNetworkException,))
     def receive_files(
         self,
         src: str,
@@ -296,7 +294,8 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
                 result = LocalCmdRunner().run(rsync, timeout=timeout)
                 self.log.debug(result.exited)
                 try_scp = False
-            except (self.exception_failure, self.exception_unexpected) as ex:
+            # rsync and scp run locally, so they raise invoke's exceptions whatever the SSH transport of this remoter is
+            except (Failure, UnexpectedExit) as ex:
                 self.log.warning("<%s>: Trying scp, rsync failed: %s", self.hostname, ex)
                 # Make sure master ssh available
                 files_received = False
@@ -329,8 +328,8 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
                 scp = self._make_scp_cmd([remote_source], local_dest)
                 try:
                     result = LocalCmdRunner().run(scp, timeout=timeout)
-                except self.exception_unexpected as ex:
-                    if self._is_error_retryable(ex.result.stderr):
+                except UnexpectedExit as ex:
+                    if self._is_copy_error_retryable(ex.result.stderr):
                         raise RetryableNetworkException(ex.result.stderr, original=ex) from ex
                     raise
                 if sudo:
@@ -353,7 +352,8 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
             self._set_umask_perms(dst)
         return files_received
 
-    @retrying(n=3, sleep_time=5, allowed_exceptions=(RetryableNetworkException,))
+    # Retry for at least ~30s: sshd was seen refusing new connections for up to ~26s during log collection
+    @retrying(n=4, sleep_time=10, allowed_exceptions=(RetryableNetworkException,))
     def send_files(
         self,
         src: str,
@@ -389,7 +389,6 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
 
         :raises: invoke.exceptions.UnexpectedExit, invoke.exceptions.Failure if the remote copy command failed
         """
-
         self.log.debug("<%s>: Send files (src) %s -> (dst) %s", self.hostname, src, dst)
         # Start a master SSH connection if necessary.
         source_is_dir = False
@@ -409,7 +408,7 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
                 )
                 LocalCmdRunner().run(rsync)
                 try_scp = False
-            except (self.exception_failure, self.exception_unexpected) as details:
+            except (Failure, UnexpectedExit) as details:
                 self.log.warning("<%s>: Trying scp, rsync failed: %s", self.hostname, details)
                 files_sent = False
 
@@ -467,8 +466,8 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
                 scp = self._make_scp_cmd(local_sources, remote_dest)
                 try:
                     result = LocalCmdRunner().run(scp)
-                except self.exception_unexpected as ex:
-                    if self._is_error_retryable(ex.result.stderr):
+                except UnexpectedExit as ex:
+                    if self._is_copy_error_retryable(ex.result.stderr):
                         raise RetryableNetworkException(ex.result.stderr, original=ex) from ex
                     raise
                 if sudo:
@@ -492,9 +491,7 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
         return self._use_rsync
 
     def _check_rsync(self) -> bool:
-        """
-        Check if rsync is available on the remote host.
-        """
+        """Check if rsync is available on the remote host."""
         result = self.run("/usr/bin/rsync --version", ignore_status=True)
         return result.ok
 
@@ -561,10 +558,9 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
         :param is_local: Whether the paths should be interpreted as local or
             remote paths.
         """
-
-        # non-trailing slash paths should just work
+        # non-trailing slash paths need no globs; a local one goes through the local shell, so quote it
         if not pth or pth[-1] != "/":
-            return [pth]
+            return [quote(pth) if is_local and pth else pth]
 
         # make a function to test if a pattern matches any files
         if is_local:
@@ -606,7 +602,6 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
         Given a destination file/dir (recursively) set the permissions on
         all the files and directories to the max allowed by running umask.
         """
-
         # now this looks strange but I haven't found a way in Python to _just_
         # get the umask, apparently the only option is to try to set it
         umask = os.umask(0)
@@ -781,7 +776,6 @@ class RemoteCmdRunnerBase(CommandRunner, RetryMixin):
         :param timestamp_logs: If True, log entries will be timestamped
         :return:
         """
-
         watchers = self._setup_watchers(
             verbose=verbose, log_file=log_file, additional_watchers=watchers, timestamp_logs=timestamp_logs
         )

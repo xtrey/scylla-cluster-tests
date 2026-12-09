@@ -3,8 +3,8 @@
 // trick from https://github.com/jenkinsci/workflow-cps-global-lib-plugin/pull/43
 def lib = library identifier: 'sct@snapshot', retriever: legacySCM(scm)
 
-def target_backends = ['aws', 'gce', 'oci', 'docker', 'k8s-local-kind-aws', 'k8s-eks', 'azure', 'xcloud-aws', 'xcloud-gce', 'vs-docker', 'vs-aws', 'minicloud-aws', 'minicloud-gce', 'artifacts-ami', 'artifacts-centos9', 'artifacts-ubuntu2204']
-def sct_runner_backends = ['aws', 'gce', 'oci', 'docker', 'k8s-local-kind-aws', 'k8s-eks', 'azure', 'xcloud-aws', 'xcloud-gce', 'vs-docker', 'vs-aws', 'minicloud-aws', 'minicloud-gce', 'artifacts-ami', 'artifacts-centos9', 'artifacts-ubuntu2204']
+def target_backends = ['aws', 'gce', 'oci', 'docker', 'k8s-local-kind-aws', 'k8s-eks', 'azure', 'xcloud-aws', 'xcloud-gce', 'vs-docker', 'vs-aws', 'minicloud-aws', 'minicloud-gce', 'minicloud-azure', 'artifacts-ami', 'artifacts-centos9', 'artifacts-ubuntu2204']
+def sct_runner_backends = ['aws', 'gce', 'oci', 'docker', 'k8s-local-kind-aws', 'k8s-eks', 'azure', 'xcloud-aws', 'xcloud-gce', 'vs-docker', 'vs-aws', 'minicloud-aws', 'minicloud-gce', 'minicloud-azure', 'artifacts-ami', 'artifacts-centos9', 'artifacts-ubuntu2204']
 // Run only by the `test-artifacts` label, never by the `test-provision*` labels.
 def artifacts_backends = ['artifacts-ami', 'artifacts-centos9', 'artifacts-ubuntu2204']
 
@@ -29,7 +29,7 @@ def createRunConfiguration(String backend) {
     } else if (backend == 'oci') {
         configuration.oci_region_name = 'us-ashburn-1'
         configuration.availability_zone = 'a,b,c'
-        configuration.simulated_racks = 0
+        configuration.test_config = '["test-cases/PR-provision-test.yaml", "configurations/oci/provision-spot-in-any-availability-domain.yaml"]'
         configuration.oci_instance_type_db = 'VM.Standard3.Flex:4:32'
         configuration.data_volume_disk_num = 2
         configuration.data_volume_disk_type = 'ultra'
@@ -62,12 +62,12 @@ def createRunConfiguration(String backend) {
         }
     }
 
-    if (backend in ['minicloud-aws', 'minicloud-gce']) {
+    if (backend in ['minicloud-aws', 'minicloud-gce', 'minicloud-azure']) {
         // The artifacts test against minicloud running on the sct-runner, the same tests as
-        // jenkins-pipelines/oss/minicloud/minicloud-artifact-{ami,gce-image}.jenkinsfile. The
-        // runner is a real nested-virtualization instance, sized by configurations/minicloud/*.yaml.
-        // The default scylla_version (latest release) matters: minicloud builds the guest disk
-        // from the published image, and dev images are not readable from the QA account.
+        // jenkins-pipelines/oss/minicloud/minicloud-artifact-{ami,gce-image,azure-image}.jenkinsfile.
+        // The runner is a real nested-virtualization instance, sized by configurations/minicloud/*.yaml.
+        // On AWS and GCE the default scylla_version (latest release) matters: minicloud builds the
+        // guest disk from the published image, and dev images are not readable from the QA account.
         // Not `minicloud`: curr_params is also getJenkinsLabels' overrides map, where that key
         // selects the local KVM agent instead of the sct-runner topology used here.
         configuration.with_minicloud = true
@@ -77,10 +77,19 @@ def createRunConfiguration(String backend) {
             configuration.backend = 'aws'
             configuration.availability_zone = 'a'
             configuration.test_config = '["test-cases/artifacts/ami.yaml", "configurations/minicloud.yaml", "configurations/minicloud/aws.yaml"]'
-        } else {
+        } else if (backend == 'minicloud-gce') {
             configuration.backend = 'gce'
             configuration.gce_datacenter = 'us-east1'
             configuration.test_config = '["test-cases/artifacts/gce-image.yaml", "configurations/minicloud.yaml", "configurations/minicloud/gce.yaml"]'
+        } else {
+            // Pinned marketplace URN, as in minicloud-artifact-azure-image.jenkinsfile: minicloud cannot use
+            // the community-gallery image that scylla_version resolves to. SCT reads the version from the URN,
+            // so remove scylla_version.
+            configuration.backend = 'azure'
+            configuration.azure_region_name = 'eastus'
+            configuration.azure_image_db = 'scylladb1631195365807:scylladb-enterprise-vm:scylla-enterprise-vm:2026.3.3'
+            configuration.remove('scylla_version')
+            configuration.test_config = '["test-cases/artifacts/azure-image.yaml", "configurations/minicloud.yaml", "configurations/minicloud/azure.yaml"]'
         }
     }
 
@@ -145,7 +154,7 @@ def runRestoreMonitoringStack(){
 pipeline {
     agent {
         label {
-            label "aws-sct-builders-eu-west-1-v3-CI"
+            label "aws-sct-builders-eu-west-1-v8-CI"
         }
     }
     parameters {
@@ -162,6 +171,8 @@ pipeline {
     }
     options {
         timestamps()
+        // backstop: the stage timeouts add up to about 15 hours
+        timeout(time: 16, unit: 'HOURS')
         disableConcurrentBuilds(abortPrevious: true)
         buildDiscarder(logRotator(numToKeepStr: '10'))
     }
@@ -181,6 +192,9 @@ pipeline {
                 catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
                     script {
                         dockerLogin(params)
+                        // The provision tests check SCT out into '<backend>/scylla-cluster-tests' of this workspace.
+                        // Left over from an earlier build, an 'oci/' or 'azure/' directory makes ruff sort those imports as first-party
+                        sh "git clean -ffdx -- ${target_backends.join(' ')}"
                         // also check the commit-message for the rules we want
                         sh 'touch ./.git/COMMIT_EDITMSG'
                         sh '''#!/bin/bash
@@ -384,6 +398,7 @@ pipeline {
                         "test-provision-vs-aws", "test-provision-vs-aws-reuse",
                         "test-provision-minicloud-aws",
                         "test-provision-minicloud-gce",
+                        "test-provision-minicloud-azure",
                         "test-artifacts",
                     ].join(",")
                     return pullRequestContainsLabels(labels)
@@ -428,6 +443,7 @@ pipeline {
                                                 echo "${err}"
                                             }
                                         }
+                                        def runner_failed = false
                                         if (sct_runner_backends.contains(backend)){
                                             try {
                                                 wrap([$class: 'BuildUser']) {
@@ -440,133 +456,138 @@ pipeline {
                                                 }
                                             } catch(Exception err) {
                                                 echo "${err}"
-                                                pullRequestSetResult('failure', "jenkins/provision_${backend}", 'Some test cases are failed')
+                                                runner_failed = true
+                                                pullRequestSetResult('failure', "jenkins/provision_${backend}", 'Creating SCT runner failed')
                                                 markStepFailed("Creating SCT runner failed: ${err}")
                                             }
                                         }
-                                        try {
-                                            wrap([$class: 'BuildUser']) {
-                                                dir(working_dir) {
-                                                    if (curr_params.with_minicloud) {
-                                                        // Must be up before anything calls the EC2/GCE API.
-                                                        timeout(time: 15, unit: 'MINUTES') {
-                                                            startMinicloud(curr_params)
-                                                        }
-                                                    }
-                                                    timeout(time: 30, unit: 'MINUTES') {
-                                                        if (curr_params.backend == 'xcloud') {
-                                                            echo "Scylla Cloud backend selected: provisioning loader nodes only on ${curr_params.xcloud_provider} cloud provider"
-                                                        }
-                                                        if (curr_params.with_minicloud) {
-                                                            echo 'The artifacts test provisions its own node. No additional resources to be provisioned.'
-                                                        } else if (backend in artifacts_backends) {
-                                                            echo 'The artifacts test provisions its own node. No additional resources to be provisioned.'
-                                                        } else if (curr_params.backend == 'xcloud' || curr_params.backend == 'aws' || curr_params.backend == 'gce' || curr_params.backend == 'azure' || curr_params.backend == 'oci') {
-                                                            provisionResources(curr_params, builder.region)
-                                                        } else if (curr_params.backend.contains('docker')) {
-                                                            sh """
-                                                                echo 'Tests are to be executed on Docker backend in SCT-Runner. No additional resources to be provisioned.'
-                                                            """
-                                                        } else {
-                                                            sh """
-                                                                echo 'Skipping resource provisioning because this backend is not supported'
-                                                            """
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        } catch(Exception err) {
-                                            echo "${err}"
-                                            pullRequestSetResult('failure', "jenkins/provision_${backend}", 'Resource provisioning failed')
-                                            markStepFailed("Resource provisioning failed: ${err}")
-                                        }
-                                        try {
-                                            wrap([$class: 'BuildUser']) {
-                                                dir(working_dir) {
-                                                    timeout(time: 5, unit: 'MINUTES') {
-                                                        createArgusTestRun(curr_params)
-                                                    }
-                                                }
-                                            }
-                                        } catch(Exception err) {
-                                            echo "${err}"
-                                            markStepFailed("Creating Argus test run failed: ${err}", false)
-                                        }
-                                        try {
-                                            wrap([$class: 'BuildUser']) {
-                                                env.BUILD_USER_ID=env.CHANGE_AUTHOR
-                                                timeout(time: 300, unit: 'MINUTES') {
-                                                    dir(working_dir) {
-                                                        echo "Run provision test"
-                                                        runSctTest(curr_params, builder.region, curr_params.get('functional_tests', false))
-                                                        pullRequestSetResult('success', "jenkins/provision_${backend}", 'All test cases are passed')
-                                                    }
-                                                }
-                                            }
-                                        } catch(Exception err) {
-                                            echo "${err}"
-                                            pullRequestSetResult('failure', "jenkins/provision_${backend}", 'Some test cases are failed')
-                                            markStepFailed("Provision test failed: ${err}")
-                                        }
-                                        try {
-                                            wrap([$class: 'BuildUser']) {
-                                                timeout(time: 90, unit: 'MINUTES') {
-                                                    dir(working_dir) {
-                                                        runCollectLogs(curr_params, builder.region)
-                                                    }
-                                                }
-                                            }
-                                        } catch(Exception err) {
-                                            echo "${err}"
-                                            markStepFailed("Collecting logs failed: ${err}", false)
-                                        }
-                                        // The minicloud artifacts tests run no monitor node, so there is no stack to restore.
-                                        // Neither do the artifacts tests.
-                                        if (!(backend in ['k8s-local-kind-aws', 'k8s-eks']) && !curr_params.with_minicloud && !(backend in artifacts_backends)) {
+                                        // Without the runner nothing below can run: minicloud would start on the builder, which
+                                        // has no KVM, and run-test would hide the runner error. Only the cleanup runs.
+                                        if (!runner_failed) {
                                             try {
                                                 wrap([$class: 'BuildUser']) {
-                                                    timeout(time: 25, unit: 'MINUTES') {
-                                                        dir(working_dir) {
-                                                            runRestoreMonitoringStack()
+                                                    dir(working_dir) {
+                                                        if (curr_params.with_minicloud) {
+                                                            // Must be up before anything calls the EC2/GCE API.
+                                                            timeout(time: 15, unit: 'MINUTES') {
+                                                                startMinicloud(curr_params)
+                                                            }
                                                         }
-                                                    }
-                                                }
-                                            } catch(Exception err) {
-                                                echo "${err}"
-                                                markStepFailed("Restoring monitoring stack failed: ${err}")
-                                            }
-                                        }
-                                        if (pullRequestContainsLabels("test-provision-${backend}-reuse")) {
-                                            try {
-                                                withEnv(["SCT_REUSE_CLUSTER=${env.SCT_TEST_ID}"]) {
-                                                    wrap([$class: 'BuildUser']) {
-                                                        env.BUILD_USER_ID=env.CHANGE_AUTHOR
-                                                        timeout(time: 300, unit: 'MINUTES') {
-                                                            dir(working_dir) {
-                                                                echo "Reuse the cluster and re-run provision test"
-                                                                runSctTest(curr_params, builder.region, curr_params.get('functional_tests', false))
-                                                                pullRequestSetResult('success', "jenkins/provision_${backend}", 'All test cases are passed')
+                                                        timeout(time: 30, unit: 'MINUTES') {
+                                                            if (curr_params.backend == 'xcloud') {
+                                                                echo "Scylla Cloud backend selected: provisioning loader nodes only on ${curr_params.xcloud_provider} cloud provider"
+                                                            }
+                                                            if (curr_params.with_minicloud) {
+                                                                echo 'The artifacts test provisions its own node. No additional resources to be provisioned.'
+                                                            } else if (backend in artifacts_backends) {
+                                                                echo 'The artifacts test provisions its own node. No additional resources to be provisioned.'
+                                                            } else if (curr_params.backend == 'xcloud' || curr_params.backend == 'aws' || curr_params.backend == 'gce' || curr_params.backend == 'azure' || curr_params.backend == 'oci') {
+                                                                provisionResources(curr_params, builder.region)
+                                                            } else if (curr_params.backend.contains('docker')) {
+                                                                sh """
+                                                                    echo 'Tests are to be executed on Docker backend in SCT-Runner. No additional resources to be provisioned.'
+                                                                """
+                                                            } else {
+                                                                sh """
+                                                                    echo 'Skipping resource provisioning because this backend is not supported'
+                                                                """
                                                             }
                                                         }
                                                     }
                                                 }
                                             } catch(Exception err) {
                                                 echo "${err}"
-                                                pullRequestSetResult('failure', "jenkins/provision_${backend}", 'Some test cases are failed during cluster reuse test')
-                                                markStepFailed("Cluster reuse test failed: ${err}")
+                                                pullRequestSetResult('failure', "jenkins/provision_${backend}", 'Resource provisioning failed')
+                                                markStepFailed("Resource provisioning failed: ${err}")
                                             }
-                                        }
-                                        try {
-                                            wrap([$class: 'BuildUser']) {
-                                                dir(working_dir) {
-                                                    timeout(time: 5, unit: 'MINUTES') {
-                                                        finishArgusTestRun(curr_params, currentBuild)
+                                            try {
+                                                wrap([$class: 'BuildUser']) {
+                                                    dir(working_dir) {
+                                                        timeout(time: 5, unit: 'MINUTES') {
+                                                            createArgusTestRun(curr_params)
+                                                        }
                                                     }
                                                 }
+                                            } catch(Exception err) {
+                                                echo "${err}"
+                                                markStepFailed("Creating Argus test run failed: ${err}", false)
                                             }
-                                        } catch(Exception err) {
-                                            echo "${err}"
-                                            markStepFailed("Finishing Argus test run failed: ${err}", false)
+                                            try {
+                                                wrap([$class: 'BuildUser']) {
+                                                    env.BUILD_USER_ID=env.CHANGE_AUTHOR
+                                                    timeout(time: 300, unit: 'MINUTES') {
+                                                        dir(working_dir) {
+                                                            echo "Run provision test"
+                                                            runSctTest(curr_params, builder.region, curr_params.get('functional_tests', false))
+                                                            pullRequestSetResult('success', "jenkins/provision_${backend}", 'All test cases are passed')
+                                                        }
+                                                    }
+                                                }
+                                            } catch(Exception err) {
+                                                echo "${err}"
+                                                pullRequestSetResult('failure', "jenkins/provision_${backend}", 'Some test cases are failed')
+                                                markStepFailed("Provision test failed: ${err}")
+                                            }
+                                            try {
+                                                wrap([$class: 'BuildUser']) {
+                                                    timeout(time: 90, unit: 'MINUTES') {
+                                                        dir(working_dir) {
+                                                            runCollectLogs(curr_params, builder.region)
+                                                        }
+                                                    }
+                                                }
+                                            } catch(Exception err) {
+                                                echo "${err}"
+                                                markStepFailed("Collecting logs failed: ${err}", false)
+                                            }
+                                            // The minicloud artifacts tests run no monitor node, so there is no stack to restore.
+                                            // Neither do the artifacts tests.
+                                            if (!(backend in ['k8s-local-kind-aws', 'k8s-eks']) && !curr_params.with_minicloud && !(backend in artifacts_backends)) {
+                                                try {
+                                                    wrap([$class: 'BuildUser']) {
+                                                        timeout(time: 25, unit: 'MINUTES') {
+                                                            dir(working_dir) {
+                                                                runRestoreMonitoringStack()
+                                                            }
+                                                        }
+                                                    }
+                                                } catch(Exception err) {
+                                                    echo "${err}"
+                                                    markStepFailed("Restoring monitoring stack failed: ${err}")
+                                                }
+                                            }
+                                            if (pullRequestContainsLabels("test-provision-${backend}-reuse")) {
+                                                try {
+                                                    withEnv(["SCT_REUSE_CLUSTER=${env.SCT_TEST_ID}"]) {
+                                                        wrap([$class: 'BuildUser']) {
+                                                            env.BUILD_USER_ID=env.CHANGE_AUTHOR
+                                                            timeout(time: 300, unit: 'MINUTES') {
+                                                                dir(working_dir) {
+                                                                    echo "Reuse the cluster and re-run provision test"
+                                                                    runSctTest(curr_params, builder.region, curr_params.get('functional_tests', false))
+                                                                    pullRequestSetResult('success', "jenkins/provision_${backend}", 'All test cases are passed')
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                } catch(Exception err) {
+                                                    echo "${err}"
+                                                    pullRequestSetResult('failure', "jenkins/provision_${backend}", 'Some test cases are failed during cluster reuse test')
+                                                    markStepFailed("Cluster reuse test failed: ${err}")
+                                                }
+                                            }
+                                            try {
+                                                wrap([$class: 'BuildUser']) {
+                                                    dir(working_dir) {
+                                                        timeout(time: 5, unit: 'MINUTES') {
+                                                            finishArgusTestRun(curr_params, currentBuild)
+                                                        }
+                                                    }
+                                                }
+                                            } catch(Exception err) {
+                                                echo "${err}"
+                                                markStepFailed("Finishing Argus test run failed: ${err}", false)
+                                            }
                                         }
                                         try {
                                             wrap([$class: 'BuildUser']) {

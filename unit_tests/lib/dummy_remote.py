@@ -12,15 +12,14 @@
 # Copyright (c) 2020 ScyllaDB
 
 
-import shutil
 import logging
+import shutil
 import tempfile
 from pathlib import Path
 
+from sdcm.cluster import BaseCluster, BaseNode, BaseScyllaCluster
 from sdcm.remote import LocalCmdRunner
-from sdcm.cluster import BaseNode, BaseCluster, BaseScyllaCluster
 from sdcm.utils.common import get_data_dir_path
-
 
 LOGGER = logging.getLogger(__name__)
 
@@ -160,6 +159,6 @@ class LocalScyllaClusterDummy(BaseScyllaCluster, BaseCluster):
         raise NotImplementedError
 
     def get_ip_to_node_map(self, nodes=None):
-        """returns {ip: node} map for all nodes in cluster to get node by ip"""
+        """Returns {ip: node} map for all nodes in cluster to get node by ip"""
         source = nodes if nodes is not None else self.nodes
         return {node.ip_address: node for node in source}

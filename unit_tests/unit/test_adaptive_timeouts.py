@@ -23,20 +23,21 @@ from invoke import Result
 from sdcm.remote import RemoteCmdRunnerBase
 from sdcm.sct_config import AdaptiveTimeoutMultipliers, SCTConfiguration
 from sdcm.test_config import TestConfig
+from sdcm.utils.adaptive_timeouts import (
+    _STREAMING_OVERHEAD,
+    TABLETS_HARD_TIMEOUT,
+    Operations,
+    _get_operation_timeout_factor,
+    adaptive_timeout,
+)
 from sdcm.utils.adaptive_timeouts.load_info_store import (
+    _I4I_LARGE_BASELINE_THROUGHPUT_MB_PER_SEC,
+    _I4I_LARGE_SHARD_COUNT,
     AdaptiveTimeoutStore,
     ArgusAdaptiveTimeoutStore,
     NodeLoadInfoService,
     NodeLoadInfoServices,
-    _I4I_LARGE_BASELINE_THROUGHPUT_MB_PER_SEC,
-    _I4I_LARGE_SHARD_COUNT,
-)
-from sdcm.utils.adaptive_timeouts import (
-    _STREAMING_OVERHEAD,
-    _get_operation_timeout_factor,
-    Operations,
-    adaptive_timeout,
-    TABLETS_HARD_TIMEOUT,
+    nodetool_size_to_mb,
 )
 from unit_tests.lib.fake_cluster import DummyDbCluster
 
@@ -119,7 +120,7 @@ ID                     : aa7409d6-4129-4e6a-96f8-e571abdabe7c
 Gossip active          : true
 Thrift active          : true
 Native Transport active: true
-Load                   : 100.00 GB
+Load                   : 100.00 GiB
 Generation No          : 1678343052
 Uptime (seconds)       : 35061
 Heap Memory (MB)       : 40.31 / 247.50
@@ -312,6 +313,46 @@ def test_tablet_migration_uses_formula_when_tablets_disabled(
     hard_timeout_mock.assert_not_called()
 
 
+@mock.patch("sdcm.sct_events.system.SoftTimeoutEvent.publish_or_dump")
+@mock.patch("sdcm.sct_events.system.HardTimeoutEvent.publish_or_dump")
+def test_tablets_refresh_timeout_is_calculated_as_tablet_migration(
+    hard_timeout_mock, soft_timeout_mock, fake_node, adaptive_timeout_store, mock_tablets_feature
+):
+    # With tablets, refresh is a load-and-stream, which waits for a running tablet migration first
+    mock_tablets_feature.return_value = True
+    with adaptive_timeout(
+        operation=Operations.REFRESH, node=fake_node, stats_storage=adaptive_timeout_store, timeout=3600
+    ) as timeout:
+        throughput = _I4I_LARGE_BASELINE_THROUGHPUT_MB_PER_SEC / _I4I_LARGE_SHARD_COUNT * 3
+        estimated = int(102400 * 0.9 / throughput)
+        soft_timeout = estimated * 2 + _STREAMING_OVERHEAD
+        expected_hard = soft_timeout * 2
+        assert timeout == expected_hard
+
+    soft_timeout_mock.assert_not_called()
+    hard_timeout_mock.assert_not_called()
+    metrics = adaptive_timeout_store.get(operation=Operations.REFRESH.name)
+    assert metrics[0].get("tablets_enabled") is True
+    assert metrics[0]["hard_timeout"] == expected_hard
+
+
+@mock.patch("sdcm.sct_events.system.SoftTimeoutEvent.publish_or_dump")
+@mock.patch("sdcm.sct_events.system.HardTimeoutEvent.publish_or_dump")
+def test_refresh_uses_caller_timeout_when_tablets_disabled(
+    hard_timeout_mock, soft_timeout_mock, fake_node, adaptive_timeout_store
+):
+    with adaptive_timeout(
+        operation=Operations.REFRESH, node=fake_node, stats_storage=adaptive_timeout_store, timeout=3600
+    ) as timeout:
+        assert timeout == 3600
+
+    soft_timeout_mock.assert_not_called()
+    hard_timeout_mock.assert_not_called()
+    metrics = adaptive_timeout_store.get(operation=Operations.REFRESH.name)
+    assert metrics[0]["node_name"] == "test-node"
+    assert metrics[0]["hard_timeout"] is None
+
+
 def test_node_disk_size_mb(fake_node):
     """node_disk_size_mb should return total /var/lib/scylla filesystem size in MB.
 
@@ -325,6 +366,48 @@ def test_node_disk_size_mb(fake_node):
     )
     # 107374182400 bytes / 1024 / 1024 == 102400 MB
     assert service.node_disk_size_mb == 102400
+
+
+@pytest.mark.parametrize(
+    "value,expected_mb",
+    [
+        ("524288 bytes", 0),
+        ("1048576 B", 1),
+        ("2048.00 KiB", 2),
+        ("512.00 MiB", 512),
+        ("6.50 GiB", 6656),
+        ("1.55 TiB", 1625292),
+        ("1.00 PiB", 1073741824),
+    ],
+)
+def test_nodetool_size_to_mb(value, expected_mb):
+    assert nodetool_size_to_mb(value) == expected_mb
+
+
+# Legacy nodetool divides sizes by 1024 but labels them KB, MB, GB.
+# Since scylladb 7941b5a99b it prints the same values with the IEC labels KiB, MiB, GiB.
+@pytest.mark.parametrize(
+    "prefix,expected_mb",
+    [("K", 10), ("M", 10240), ("G", 10240 * 1024), ("T", 10240 * 1024**2), ("P", 10240 * 1024**3)],
+)
+def test_nodetool_size_to_mb_treats_legacy_and_iec_labels_alike(prefix, expected_mb):
+    assert nodetool_size_to_mb(f"10240.00 {prefix}B") == nodetool_size_to_mb(f"10240.00 {prefix}iB") == expected_mb
+
+
+@pytest.mark.parametrize("value", ["", "GiB", "1.55", "1.55 iB", "1.55 XiB", "1.55 gib", "-1.00 GiB"])
+def test_nodetool_size_to_mb_rejects_invalid_value(value):
+    with pytest.raises(ValueError, match="Couldn't parse value"):
+        nodetool_size_to_mb(value)
+
+
+def test_node_data_size_mb(fake_node):
+    service = NodeLoadInfoService(
+        remoter=fake_node.remoter,
+        name=fake_node.name,
+        scylla_version=fake_node.scylla_version_detailed,
+        node_idx="0",
+    )
+    assert service.node_data_size_mb == 102400
 
 
 def _make_service(fake_node, scylla_yaml_content: str) -> NodeLoadInfoService:

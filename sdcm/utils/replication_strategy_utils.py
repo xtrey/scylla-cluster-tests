@@ -1,14 +1,15 @@
 import ast
 import logging
 import re
-
 from contextlib import ContextDecorator
-from typing import Callable, Dict, TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable, Dict
+
+from cassandra import InvalidRequest
 
 from sdcm.exceptions import DatacenterNotResolvedError
 from sdcm.utils.cql_utils import cql_quote_if_needed
-from sdcm.utils.database_query_utils import is_system_keyspace, LOGGER
-from sdcm.utils.decorators import retrying, Retry
+from sdcm.utils.database_query_utils import is_system_keyspace
+from sdcm.utils.decorators import Retry, retrying
 from sdcm.utils.tablets.common import wait_tablets_balanced
 
 if TYPE_CHECKING:
@@ -86,12 +87,18 @@ class NetworkTopologyReplicationStrategy(ReplicationStrategy):
             raise ValueError("At least one replication factor should be provided or default_rf should be set")
 
     def __str__(self):
-        factors = ", ".join([f"'{key}': {value}" for key, value in self.replication_factors_per_dc.items()])
+        # rack lists render as CQL lists via repr
+        factors = ", ".join(
+            [
+                f"'{key}': {value!r}" if isinstance(value, list) else f"'{key}': {value}"
+                for key, value in self.replication_factors_per_dc.items()
+            ]
+        )
         return f"{{'class': '{self.class_}', {factors}}}"
 
     @property
     def replication_factors(self) -> list:
-        return [int(rf) for rf in self.replication_factors_per_dc.values()]
+        return [len(rf) if isinstance(rf, list) else int(rf) for rf in self.replication_factors_per_dc.values()]
 
 
 class LocalReplicationStrategy(ReplicationStrategy):
@@ -106,7 +113,8 @@ replication_strategies = [SimpleReplicationStrategy, NetworkTopologyReplicationS
 
 class temporary_replication_strategy_setter(ContextDecorator):
     """Context manager that allows to set replication strategy
-    and preserves all modified keyspaces for automatic rollback on exit."""
+    and preserves all modified keyspaces for automatic rollback on exit.
+    """
 
     def __init__(self, node: "BaseNode") -> None:
         self.node = node
@@ -126,8 +134,13 @@ class temporary_replication_strategy_setter(ContextDecorator):
 
     def __call__(self, **keyspaces: ReplicationStrategy) -> None:
         for keyspace, strategy in keyspaces.items():
-            self._preserve_replication_strategy(keyspace)
-            strategy.apply(self.node, keyspace)
+            try:
+                self._preserve_replication_strategy(keyspace)
+                strategy.apply(self.node, keyspace)
+            except InvalidRequest as exc:
+                # A concurrent nemesis may have dropped this keyspace in the meantime:
+                # skip it instead of aborting rollback of the remaining keyspaces.
+                LOGGER.warning("Skipping replication strategy update for keyspace %s: %s", keyspace, exc)
 
 
 class DataCenterTopologyRfControl:

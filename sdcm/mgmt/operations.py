@@ -10,23 +10,25 @@ from typing import TYPE_CHECKING, Callable, Iterator
 
 import boto3
 import yaml
+from botocore.config import Config
 from google.api_core.exceptions import Forbidden
 from invoke import exceptions
 
-from sdcm.mgmt import get_scylla_manager_tool, TaskStatus
-from sdcm.mgmt.cli import ScyllaManagerTool
-from sdcm.mgmt.common import ObjectStorageUploadMode
 from sdcm import mgmt
 from sdcm.exceptions import FilesNotCorrupted
 from sdcm.keystore import KeyStore
-from sdcm.remote import shell_script_cmd, LOCALRUNNER
-from sdcm.utils.curl import curl_with_retry
+from sdcm.mgmt import TaskStatus, get_scylla_manager_tool
+from sdcm.mgmt.cli import ScyllaManagerTool
+from sdcm.mgmt.common import ObjectStorageUploadMode
+from sdcm.remote import LOCALRUNNER, shell_script_cmd
+from sdcm.remote.remote_file import install_secret_file
 from sdcm.sct_events.system import InfoEvent
 from sdcm.test_config import TestConfig
 from sdcm.tester import ClusterTester
 from sdcm.utils.azure_utils import AzureService
-from sdcm.utils.cluster_tools import flush_nodes, major_compaction_nodes, clear_snapshot_nodes
+from sdcm.utils.cluster_tools import clear_snapshot_nodes, flush_nodes, major_compaction_nodes
 from sdcm.utils.compaction_ops import CompactionOps
+from sdcm.utils.curl import curl_with_retry
 from sdcm.utils.gce_region import GceRegion
 from sdcm.utils.gce_utils import (
     create_event_based_hold_bucket,
@@ -36,10 +38,13 @@ from sdcm.utils.gce_utils import (
     get_gce_storage_client,
 )
 from sdcm.utils.loader_utils import LoaderUtilsMixin
+from sdcm.utils.object_storage import backup_bucket_region, object_storage_endpoints
 from sdcm.utils.time_utils import ExecutionTimer
 
 if TYPE_CHECKING:
     from google.cloud.storage import Bucket
+
+OCI_AWS_CLI_CONFIG = "/root/.aws/oci-backup-config"
 
 
 class ClusterOperations(ClusterTester):
@@ -116,10 +121,25 @@ class ClusterOperations(ClusterTester):
         self._cluster_flush_and_major_compaction(keyspace, table)
         self.run_fstrim_on_all_db_nodes()
 
+    def get_keyspaces_disk_size_gb(self, keyspaces: list[str]) -> int | None:
+        """Total sstables size of the keyspaces on all DB nodes (all replicas), from monitoring metrics.
+
+        Returns None if the size can't be retrieved.
+        """
+        query = f'sum(scylla_column_family_total_disk_space{{ks=~"{"|".join(keyspaces)}"}})'
+        now = int(time.time())
+        try:
+            result = self.prometheus_db.query(query=query, start=now - 60, end=now)
+            return int(float(result[0]["values"][-1][1]) / 1024**3)
+        except Exception as exc:  # noqa: BLE001
+            self.log.error("Failed to get keyspaces disk size from monitoring for query '%s': %s", query, exc)
+            return None
+
 
 class BucketOperations(ClusterTester):
     backup_azure_blob_service = None
     backup_azure_blob_sas = None
+    backup_aws_cli = "aws"
 
     def _run_cmd_with_retry(self, executor, cmd, retries=10):
         for _ in range(retries):
@@ -146,15 +166,35 @@ class BucketOperations(ClusterTester):
         else:
             raise RuntimeError("This distro is not supported")
         self._run_cmd_with_retry(executor=node.remoter.sudo, cmd=shell_script_cmd(cmd))
+        if self.params.get("cluster_backend") == "oci":
+            # OCI object storage is reached through its S3-compatible API: OCI keys, endpoint and path-style addressing
+            endpoint = object_storage_endpoints(self.params)[0]
+            creds = self.test_config.backup_oci_credentials
+            config = dedent(f"""\
+                [default]
+                aws_access_key_id = {creds["access_key_id"]}
+                aws_secret_access_key = {creds["secret_access_key"]}
+                region = {endpoint["aws_region"]}
+                s3 =
+                    addressing_style = path
+            """)
+            install_secret_file(node.remoter, config, OCI_AWS_CLI_CONFIG)
+            self.backup_aws_cli = f"env AWS_CONFIG_FILE={OCI_AWS_CLI_CONFIG} aws --endpoint-url {endpoint['name']}"
 
     def install_gsutil_dependencies(self, node):
         if node.distro.is_ubuntu or node.distro.is_debian:
-            cmd = dedent("""
-                echo 'deb https://packages.cloud.google.com/apt cloud-sdk main' | sudo tee -a /etc/apt/sources.list.d/google-cloud-sdk.list
-                curl https://packages.cloud.google.com/apt/doc/apt-key.gpg | sudo apt-key add -
-                sudo apt-get update
+            # apt-key is gone from Ubuntu 26.04 (apt 3), so register the Google key as a keyring
+            # referenced by signed-by, as https://cloud.google.com/sdk/docs/install#deb documents
+            key_curl = curl_with_retry("https://packages.cloud.google.com/apt/doc/apt-key.gpg", silent=True)
+            cmd = dedent(f"""
+                command -v gpg >/dev/null || (apt-get update && apt-get install -y gnupg)
+                install -d -m 0755 /etc/apt/keyrings
+                {key_curl} | gpg --dearmor --yes -o /etc/apt/keyrings/cloud.google.gpg
+                echo 'deb [signed-by=/etc/apt/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main' \\
+                    | tee /etc/apt/sources.list.d/google-cloud-sdk.list
+                apt-get update
             """)
-            self._run_cmd_with_retry(executor=node.remoter.run, cmd=shell_script_cmd(cmd))
+            self._run_cmd_with_retry(executor=node.remoter.sudo, cmd=shell_script_cmd(cmd))
             node.install_package("google-cloud-cli")
         else:
             raise NotImplementedError("At the moment, we only support debian installation")
@@ -173,9 +213,8 @@ class BucketOperations(ClusterTester):
         )
         self.backup_azure_blob_sas = self.test_config.backup_azure_blob_credentials["download_sas"]
 
-    @staticmethod
-    def download_from_s3(node, source, destination):
-        node.remoter.sudo(f"aws s3 cp '{source}' '{destination}'")
+    def download_from_s3(self, node, source, destination):
+        node.remoter.sudo(f"{self.backup_aws_cli} s3 cp '{source}' '{destination}'")
 
     @staticmethod
     def download_from_gs(node, source, destination):
@@ -397,15 +436,37 @@ class SnapshotOperations(ClusterTester):
         """
         return [loc.strip().strip("'\"") for item in location_list for loc in item.split(",") if loc.strip("'\" ")]
 
-    @staticmethod
+    def _backup_s3_client(self, region_name: str | None = None):
+        """boto3 S3 client for the backup bucket.
+
+        OCI exposes object storage through an S3-compatible API, so it needs the OCI endpoint,
+        the OCI backup keys (instead of the runner's AWS ones) and path-style addressing.
+        Requests are signed with the endpoint's region; `region_name` (AWS `region_name` param) is ignored.
+        """
+        if self.params.get("cluster_backend") != "oci":
+            return boto3.client("s3", region_name=region_name)
+        endpoint = object_storage_endpoints(self.params)[0]
+        creds = TestConfig().backup_oci_credentials
+        return boto3.client(
+            "s3",
+            region_name=endpoint["aws_region"],
+            endpoint_url=endpoint["name"],
+            aws_access_key_id=creds["access_key_id"],
+            aws_secret_access_key=creds["secret_access_key"],
+            config=Config(s3={"addressing_style": "path"}),
+        )
+
     def _iter_s3_objects(
-        bucket_name: str, prefixes: list[str], region_name: str | None = None
+        self, bucket_name: str, prefixes: list[str], region_name: str | None = None
     ) -> Iterator[tuple[str, int]]:
-        """Yield (key, size) of objects under the prefixes. Bucket region is discovered if not given."""
-        if not region_name:
+        """Yield (key, size) of objects under the prefixes. Bucket region is discovered if not given.
+
+        On OCI the region comes from the configured endpoint instead (see `_backup_s3_client`).
+        """
+        if not region_name and self.params.get("cluster_backend") != "oci":
             location = boto3.client("s3").get_bucket_location(Bucket=bucket_name)["LocationConstraint"]
             region_name = location or "us-east-1"
-        paginator = boto3.client("s3", region_name=region_name).get_paginator("list_objects_v2")
+        paginator = self._backup_s3_client(region_name).get_paginator("list_objects_v2")
         for prefix in prefixes:
             for page in paginator.paginate(Bucket=bucket_name, Prefix=prefix):
                 # No Contents key means no files under the prefix
@@ -491,7 +552,7 @@ class SnapshotOperations(ClusterTester):
             Set of object path strings found in the bucket.
         """
         backend = self.params.get("backup_bucket_backend")
-        region_name = next(iter(self.params.region_names), "")
+        region_name = backup_bucket_region(self.params)
         bucket_name = bucket_location or self.params.get("backup_bucket_location")[0].format(region=region_name)
 
         file_type_prefixes = ("backup/sst",) if only_sstables else self.BACKUP_FILE_PREFIXES
@@ -522,7 +583,7 @@ class SnapshotOperations(ClusterTester):
             Set of object path strings (relative to the bucket) that belong to the given snapshot.
         """
         backend = self.params.get("backup_bucket_backend")
-        region_name = next(iter(self.params.region_names), "")
+        region_name = backup_bucket_region(self.params)
         bucket_name = bucket_location or self.params.get("backup_bucket_location")[0].format(region=region_name)
         location = f"{backend}:{bucket_name}"
 
@@ -918,7 +979,7 @@ class ManagerTestFunctionsMixIn(
     @cached_property
     def locations(self) -> list[str]:
         backend = self.params.get("backup_bucket_backend")
-        region = next(iter(self.params.region_names), "")
+        region = backup_bucket_region(self.params)
         bucket_locations = self.params.get("backup_bucket_location")
 
         buckets = [bucket.format(region=region) for bucket in bucket_locations]

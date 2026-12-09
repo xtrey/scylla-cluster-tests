@@ -73,10 +73,13 @@ Any new or modified `import` statement in a `.py` file.
 # WRONG - inline import
 def do_something():
     from sdcm.utils import common  # BAD: inline import
+
     return common.get_data()
+
 
 # RIGHT - top-level import
 from sdcm.utils import common
+
 
 def do_something():
     return common.get_data()
@@ -141,10 +144,12 @@ Any non-trivial code change (new functions, modified logic, bug fixes).
 4. **Use fixtures** via `@pytest.fixture`, not class-level setup
 5. **Use parametrize** for testing multiple inputs: `@pytest.mark.parametrize`
 6. **Mock at boundaries** — mock cloud APIs, not internal logic
+7. **Unit test rules** — for a diff under `unit_tests/unit/`, go through the Success Criteria in `skills/writing-unit-tests/SKILL.md` and cite the `UT-n` rule in each finding. Integration tests (`unit_tests/integration/`, `@pytest.mark.integration`) follow `skills/writing-integration-tests/SKILL.md`
 
 ### What to Look For
 
 - PR adds a new method but no corresponding test file or test function
+- PR adds parsing, validation, or data-transformation logic, an `SctField`, or nemesis logic with no test (a simple property accessor needs none)
 - PR fixes a bug but has no test that would have caught the original bug
 - Tests use `self.assertEqual` instead of plain `assert`
 

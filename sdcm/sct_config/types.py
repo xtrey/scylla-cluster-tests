@@ -33,7 +33,6 @@ from typing_extensions import Annotated
 
 from sdcm.utils.adaptive_timeouts import Operations
 
-
 #: Accepted string spellings of true/false, matching what `distutils.util.strtobool` accepted.
 _TRUTHY = frozenset({"y", "yes", "t", "true", "on", "1"})
 _FALSY = frozenset({"n", "no", "f", "false", "off", "0"})
@@ -201,6 +200,37 @@ def int_or_list_or_eval(value: str | int | list[int]) -> list[int] | None:
 IntOrList = Annotated[list[int], BeforeValidator(int_or_list_or_eval), InputType("int | list[int]")]
 
 
+def positive_int_or_none(value: str | int | None) -> int | None:
+    """Return None for None or a blank string, else a positive int; zero and anything else raise."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    number = value
+    if isinstance(value, str):
+        try:
+            number = int(value.strip())
+        except ValueError:
+            pass
+    if isinstance(number, int) and not isinstance(number, bool) and number >= 1:
+        return number
+    raise ValueError(f"{value} (type {type(value).__name__}) isn't a positive int or empty")
+
+
+# Config type for an optional positive count: None or a blank string means "not set".
+OptionalPositiveInt = Annotated[int | None, BeforeValidator(positive_int_or_none)]
+
+
+def positive_int_auto_or_none(value: str | int | None) -> int | str | None:
+    """Return "auto" for that word in any case, else what positive_int_or_none returns."""
+    if isinstance(value, str) and value.strip().lower() == "auto":
+        return "auto"
+    return positive_int_or_none(value)
+
+
+OptionalPositiveIntOrAuto = Annotated[
+    int | str | None, BeforeValidator(positive_int_auto_or_none), InputType("int | 'auto'")
+]
+
+
 def dict_or_str(value: dict | str | None) -> dict | None:
     """Coerce a dict, or a Python/YAML literal string holding a mapping, into a dict."""
     if value is None:
@@ -289,11 +319,12 @@ class AdaptiveTimeoutMultipliers(RootModel):
 
 
 class GrafanaPanelScreenshot(BaseModel):
-    """Capture a specific Grafana panel screenshot -- no Python code changes needed.
+    """Capture a Grafana panel, or a whole dashboard when `panel_title` is omitted -- no Python code changes needed.
 
     YAML example::
 
         grafana_screenshot_panels:
+          - dashboard_title: "Gemini"
           - dashboard_title: "Detailed"
             panel_title: "LSA total memory"
           - dashboard_title: "Overview"
@@ -302,7 +333,9 @@ class GrafanaPanelScreenshot(BaseModel):
     """
 
     dashboard_title: str = Field(description="Grafana dashboard title (substring match used for search)")
-    panel_title: str = Field(description="Panel title within the dashboard (substring match)")
+    panel_title: str | None = Field(
+        default=None, description="Panel title within the dashboard (substring match); omit for the whole dashboard"
+    )
     resolution: tuple[int, int] = Field(default=(1920, 4000), description="Screenshot resolution (width, height)")
 
     @property
@@ -311,7 +344,7 @@ class GrafanaPanelScreenshot(BaseModel):
 
     @property
     def name(self) -> str:
-        slug = f"{self.dashboard_title}-{self.panel_title}".lower()
+        slug = "-".join(filter(None, (self.dashboard_title, self.panel_title))).lower()
         return re.sub(r"[^\w\-]", "_", slug)
 
 

@@ -16,18 +16,17 @@ from functools import cached_property
 from typing import Dict, List
 
 from sdcm import cluster
-from sdcm.provision.azure.provisioner import AzureProvisioner
-from sdcm.provision.provisioner import PricingModel, VmInstance
-from sdcm.sct_events.system import SpotTerminationEvent
 from sdcm.kernel_panic_checker import AzureKernelPanicChecker
 from sdcm.nemesis.utils.node_allocator import mark_new_nodes_as_running_nemesis
-from sdcm.sct_provision import region_definition_builder
-from sdcm.sct_provision.instances_provider import provision_instances_with_fallback
+from sdcm.provision.azure.provisioner import AzureProvisioner
 from sdcm.provision.network_configuration import (
     NetworkInterface,
     azure_network_interfaces,
     network_interfaces_count,
 )
+from sdcm.provision.provisioner import PricingModel, VmInstance
+from sdcm.sct_provision import region_definition_builder
+from sdcm.sct_provision.instances_provider import provision_instances_with_fallback
 from sdcm.utils.azure_utils import (
     HEREDOC_DELIMITER,
     SECONDARY_NICS_SCRIPT,
@@ -51,9 +50,7 @@ class Ipv6AddressNotFoundError(Exception):
 
 
 class AzureNode(cluster.BaseNode):
-    """
-    Wraps Azure instances, so that we can also control the instance through SSH.
-    """
+    """Wraps Azure instances, so that we can also control the instance through SSH."""
 
     METADATA_BASE_URL = "http://169.254.169.254/metadata/instance/"
 
@@ -297,7 +294,7 @@ class AzureNode(cluster.BaseNode):
                 self.last_event_document_incarnation = status["DocumentIncarnation"]
                 if event["EventType"] == "Preempt":
                     message = f"Got spot termination event for node: {event['Resources']}. VM eviction time is {event['NotBefore']}."
-                    SpotTerminationEvent(node=self, message=message).publish()
+                    self.report_spot_termination(message)
                 else:
                     # other EventType's that can be triggered by Azure's maintenance: "Reboot" | "Redeploy" | "Freeze" | "Terminate"
                     self.log.warning(f"Unhandled Azure scheduled event: {event}")
@@ -399,8 +396,10 @@ class AzureNode(cluster.BaseNode):
         return self._instance.private_ip_address
 
     def configure_remote_logging(self) -> None:
-        """Remote logging configured upon vm provisioning using UserDataObject"""
-        return
+        """Check that vector runs: a UserDataObject configures remote logging when the VM is provisioned."""
+        if self.parent_cluster.params.get("logs_transport") != "vector":
+            return
+        self._ensure_vector_is_active()
 
     def query_azure_metadata(self, path: str, api_version: str = "2024-07-17") -> str:
         url = f"{self.METADATA_BASE_URL}{path}?api-version={api_version}"
@@ -408,7 +407,13 @@ class AzureNode(cluster.BaseNode):
 
     @cached_property
     def private_dns_name(self) -> str:
-        return resolve_ip_to_dns(self.private_ip_address)
+        try:
+            return resolve_ip_to_dns(self.private_ip_address)
+        except ValueError:
+            if self.use_dns_names:
+                raise
+            self.log.warning("No PTR record for %s, using the node name as its DNS name", self.private_ip_address)
+            return self.name
 
 
 class AzureCluster(cluster.BaseCluster):

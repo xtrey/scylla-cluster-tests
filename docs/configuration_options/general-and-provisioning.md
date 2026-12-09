@@ -5,7 +5,7 @@
 Cluster topology, region/AZ placement, instance provisioning, credentials and test-level
 plumbing. Options here apply to every backend and every test type.
 
-**74 options.**
+**77 options.**
 
 
 <a id="adaptive_timeout_multipliers"></a>
@@ -221,11 +221,33 @@ How to select number of shards of Scylla. Expected values: default/random.<br>De
 **type:** Literal['default', 'random']
 
 
+<a id="docker_min_free_space_gb_loader"></a>
+
+## **docker_min_free_space_gb_loader** / SCT_DOCKER_MIN_FREE_SPACE_GB_LOADER
+
+Free space, in GB, the Docker image store of a loader host needs before the run pulls the stress<br>tool images. Setup first removes images no container uses, then fails if the space is still short.<br>A host that is both loader and monitor needs the sum. 0 turns the check off.
+
+**default:** 3
+
+**type:** int
+
+
+<a id="docker_min_free_space_gb_monitor"></a>
+
+## **docker_min_free_space_gb_monitor** / SCT_DOCKER_MIN_FREE_SPACE_GB_MONITOR
+
+Free space, in GB, the Docker image store of a monitor host needs before the run pulls the<br>monitoring stack images. Setup first removes images no container uses, then fails if the space is still short.<br>A host that is both loader and monitor needs the sum. 0 turns the check off.
+
+**default:** 10
+
+**type:** int
+
+
 <a id="fallback_to_next_availability_zone"></a>
 
 ## **fallback_to_next_availability_zone** / SCT_FALLBACK_TO_NEXT_AVAILABILITY_ZONE
 
-On capacity errors, automatically retry provisioning in the next available AZ in the same region. Backend-agnostic parameter; supersedes [`aws_fallback_to_next_availability_zone`](aws-backend.md#aws_fallback_to_next_availability_zone).
+On capacity errors, automatically retry provisioning in the next available AZ in the same region. Backend-agnostic parameter; supersedes [`aws_fallback_to_next_availability_zone`](aws-backend.md#aws_fallback_to_next_availability_zone). On OCI, each node goes to any configured AD which has capacity, so use it with [`simulated_racks`](#simulated_racks).
 
 **default:** False
 
@@ -752,6 +774,17 @@ Duration (min) up to which [`instance_provision`](#instance_provision) defaults 
 **default:** 720
 
 **type:** int
+
+
+<a id="spot_termination_retry"></a>
+
+## **spot_termination_retry** / SCT_SPOT_TERMINATION_RETRY
+
+Re-run the test inside the same Jenkins build when an attempt is lost to a spot reclaim. One [`instance_provision`](#instance_provision) value per retry, e.g. `[spot, on_demand]`: at most 2 entries, and the last must be `on_demand`, so a retrying test always ends on an attempt that cannot be reclaimed. Empty (the default) means no retry. Read by `sct.py spot-retry-decision`; only pipelines that call `runWithSpotRetry` act on it.
+
+**default:** []
+
+**type:** str | list[str] → list[str]
 
 
 <a id="ssh_transport"></a>

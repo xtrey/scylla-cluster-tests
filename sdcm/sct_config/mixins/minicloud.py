@@ -17,15 +17,22 @@ from typing import ClassVar
 
 from pydantic import BaseModel
 
-from sdcm.sct_config.types import Boolean, SctField, String, StringOrList
+from sdcm.sct_config.types import (
+    Boolean,
+    OptionalPositiveInt,
+    OptionalPositiveIntOrAuto,
+    SctField,
+    String,
+    StringOrList,
+)
 
 
 class MinicloudConfigMixin(BaseModel):
     """Minicloud.
 
     Minicloud is an AWS-API-compatible environment rather than a cloud of its own: it runs with
-    `cluster_backend: aws` and an endpoint override, and these options control the local minicloud
-    service.
+    the `aws`, `gce` or `azure` cluster backend and an endpoint override, and these options control
+    the local minicloud service.
 
     See ``sdcm.sct_config.mixins`` for how these are assembled into ``SCTConfiguration``.
     """
@@ -33,9 +40,15 @@ class MinicloudConfigMixin(BaseModel):
     #: Section title used to group this mixin's options in the generated documentation.
     config_group: ClassVar[str] = "Minicloud"
 
+    minicloud_azure_scratch_resource_group: String = SctField(
+        description="Azure resource group that minicloud uses for the temporary managed disk of an image "
+        "export. SCT ensures it exists, with the real Azure credential, before the container starts and never "
+        "deletes it; minicloud only creates and deletes disks inside it",
+    )
     minicloud_container_cpus: String = SctField(
         description="Cap the minicloud container's CPU allowance, in docker --cpus form "
-        "(e.g. '8' or '7.5'). Empty means no limit",
+        "(e.g. '8' or '7.5'). Empty means no limit. `auto` sizing then counts only this many host "
+        "threads, rounded down",
     )
     minicloud_container_memory: String = SctField(
         description="Cap the minicloud container's memory (e.g. '32GiB'). Empty means no docker "
@@ -59,6 +72,13 @@ class MinicloudConfigMixin(BaseModel):
         description="GCS bucket for minicloud GCE image staging. Empty means derive "
         "<project>-minicloud-staging and create it on demand",
     )
+    minicloud_io_properties_margin: float = SctField(
+        ge=0,
+        lt=1,
+        description="Share of the host disk figure in configurations/minicloud/scylla.d/io_properties.yaml "
+        "held back for the loader, the monitor and the host itself before the rest is divided between "
+        "the db guests of the run (a fraction, 0.05 = 5%)",
+    )
     minicloud_keep_alive: Boolean = SctField(
         description="Leave the minicloud container running after the test instead of tearing it down "
         "(CI sets this so separate provision/test/collect/clean stages reach the same container)",
@@ -67,12 +87,43 @@ class MinicloudConfigMixin(BaseModel):
         description="Enable lightweight mode for minicloud deployments",
     )
     minicloud_lightweight_memory: String = SctField(
-        description="Memory allocation for lightweight minicloud deployments",
+        description="Memory allocation for lightweight minicloud deployments, "
+        "or `auto`: SCT derives it from the host when minicloud starts",
     )
-    minicloud_lightweight_vcpus: int = SctField(
-        description="vCPUs per guest in lightweight mode. Scylla runs one shard per vCPU, so this "
-        "multiplies with minicloud_lightweight_memory across every guest in the test — raise it "
-        "only on a host with cores to spare",
+    minicloud_auto_memory_max: String = SctField(
+        description="Largest db guest memory that `auto` sizing picks, for example 16GiB on a big host. "
+        "It steps down in 1GiB steps to the smallest size that gives each Scylla shard 1GiB",
+    )
+    minicloud_auto_vcpus_max: int = SctField(
+        ge=2,
+        description="Largest db guest vCPU count that `auto` sizing picks, for example 4 on a big host. "
+        "It steps down to 2 until the db guests, the monitor and the loader fit the host threads "
+        "and the memory gives each Scylla shard 1GiB",
+    )
+    minicloud_lightweight_memory_loader: String = SctField(
+        description="RAM for loader guests in lightweight mode (minicloud matches their NodeType tag), "
+        "for example 2GiB. Empty gives them minicloud_lightweight_memory, the db size. "
+        "Or `auto`: SCT gives the loader 2GiB to 4GiB from the memory the db guests leave",
+    )
+    minicloud_lightweight_memory_monitor: String = SctField(
+        description="RAM for monitor guests in lightweight mode (minicloud matches their NodeType tag), "
+        "for example 2GiB. Empty gives them minicloud_lightweight_memory, the db size. "
+        "Ignored with use_mgmt on: Scylla Manager local Scylla needs the db size",
+    )
+    minicloud_lightweight_vcpus: OptionalPositiveIntOrAuto = SctField(
+        description="vCPUs per db guest in lightweight mode. Scylla runs one shard per vCPU, so this "
+        "multiplies with minicloud_lightweight_memory across every db guest in the test; raise it "
+        "only on a host with cores to spare. Or `auto`: SCT derives it from the host when minicloud starts",
+    )
+    minicloud_lightweight_vcpus_loader: OptionalPositiveIntOrAuto = SctField(
+        description="vCPUs for loader guests in lightweight mode (minicloud matches their NodeType tag). "
+        "Empty gives them minicloud_lightweight_vcpus, the db count. "
+        "Or `auto`: SCT derives it from the host when minicloud starts, at most 1 vCPU per GiB of "
+        "loader memory: two cassandra-stress JVMs ran out of a 2GiB loader at 3-4 vCPUs",
+    )
+    minicloud_lightweight_vcpus_monitor: OptionalPositiveInt = SctField(
+        description="vCPUs for monitor guests in lightweight mode (minicloud matches their NodeType tag). "
+        "Empty gives them minicloud_lightweight_vcpus, the db count. Ignored with use_mgmt on",
     )
     minicloud_lock_guest_memory: Boolean = SctField(
         description="Keep guest RAM from being swapped out on the host. On: Scylla keeps its own "
@@ -87,8 +138,15 @@ class MinicloudConfigMixin(BaseModel):
         "each costs ~2s at start-up)",
     )
     minicloud_s3_passthrough_buckets: StringOrList = SctField(
-        description="S3 buckets minicloud proxies to real AWS (keystore, job artifacts, downloads). "
+        description="S3 buckets minicloud proxies to real AWS (keystore, job artifacts, downloads, test sstables). "
         "Backend-independent: GCE runs reach S3 for the same content",
+    )
+    minicloud_scylla_overcommitted_cpu: Boolean = SctField(
+        description="Start scylla-server on db guests with --idle-poll-time-us 0 --poll-aio 0, so the "
+        "reactors give the host CPU back instead of polling while they wait. Unlike --overprovisioned, "
+        "it does not change thread affinity or memory settings. Turn off to keep production polling. "
+        "If append_scylla_args already sets --idle-poll-time-us, --poll-aio or --overprovisioned, "
+        "SCT keeps those",
     )
     minicloud_scylla_reserve_memory: String = SctField(
         description="Extra memory reserved by scylla-server for the guest OS on lightweight minicloud guests, "

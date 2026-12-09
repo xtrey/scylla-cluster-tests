@@ -16,16 +16,17 @@ import re
 import pytest
 
 from sdcm.sct_events import Severity
-from sdcm.sct_events.base import LogEvent
+from sdcm.sct_events.base import LogEvent, find_log_event
 from sdcm.sct_events.database import (
+    SYSTEM_ERROR_EVENTS,
+    SYSTEM_ERROR_EVENTS_PATTERNS,
+    TOLERABLE_REACTOR_STALL,
+    TOLERABLE_TOPOLOGY_BARRIER_STALL,
     DatabaseLogEvent,
     FullScanEvent,
     IndexSpecialColumnErrorEvent,
-    TOLERABLE_REACTOR_STALL,
-    SYSTEM_ERROR_EVENTS,
-    SYSTEM_ERROR_EVENTS_PATTERNS,
+    get_system_error_events_patterns,
 )
-from sdcm.utils.issues_by_keyword.find_known_issue import FindIssuePerBacktrace
 
 
 def test_known_system_errors():
@@ -74,38 +75,52 @@ def test_reactor_stalled_severity():
     assert event2.line_number == 2
 
 
-def test_find_issue_by_reactor_stall(test_data_dir):
-    with (test_data_dir / "reactor_stalls_with_known_issue.log").open(encoding="utf-8") as sct_log:
-        backtrace = sct_log.readlines()
+@pytest.mark.parametrize(
+    "held_for,expected_severity",
+    [
+        pytest.param(f"{TOLERABLE_TOPOLOGY_BARRIER_STALL - 0.001}", Severity.WARNING, id="just_below_threshold"),
+        pytest.param(f"{TOLERABLE_TOPOLOGY_BARRIER_STALL}", Severity.ERROR, id="integer_at_threshold"),
+        pytest.param(f"{TOLERABLE_TOPOLOGY_BARRIER_STALL}.000", Severity.ERROR, id="fraction_at_threshold"),
+    ],
+)
+def test_topology_barrier_stall_hold_time_sets_severity(held_for, expected_severity):
+    """Stalls at or above the tolerable hold time must be ERROR; shorter ones stay WARNING."""
+    line = f"token_metadata - topology version 1372 held for {held_for} [s] past expiry, released at: 0x194b7ff"
 
-    find_issue_obj = FindIssuePerBacktrace()
-    event = DatabaseLogEvent.REACTOR_STALLED().add_info("node4", "Reactor stalled for 45 ms", 1)
-    issue_url = find_issue_obj.find_issue(backtrace_type=event.type, decoded_backtrace="\n".join(backtrace))
-    event.known_issue = issue_url
-    assert event.known_issue == "https://github.com/scylladb/scylladb/issues/8828"
+    event = DatabaseLogEvent.TOPOLOGY_BARRIER_STALL().add_info(node="n1", line=line, line_number=1)
+
+    assert event.severity == expected_severity
+    assert event.node == "n1"
+    assert event.line_number == 1
+
+
+def test_topology_barrier_stall_unparseable_hold_time_keeps_default_severity():
+    """A line without a readable hold time must still publish, with the default WARNING severity."""
+    event = DatabaseLogEvent.TOPOLOGY_BARRIER_STALL().add_info(
+        node="n1", line="token_metadata - topology version 1372 held for", line_number=1
+    )
+
+    assert event.severity == Severity.WARNING
 
 
 @pytest.mark.parametrize(
-    "symbol,expected",
+    "enabled,expected_type,expected_severity",
     [
-        ("gms::gossiper::do_send_ack2_msg", "https://scylladb.atlassian.net/browse/SCYLLADB-3114"),
-        # the sibling SYN path (jira:SCYLLADB-4852) is a different issue
-        ("gms::gossiper::do_send_ack_msg", None),
+        pytest.param(True, "TOPOLOGY_BARRIER_STALL", Severity.WARNING, id="enabled_publishes_stall_event"),
+        pytest.param(False, "WARNING", Severity.SUPPRESS, id="disabled_falls_back_to_suppressed_warning"),
     ],
 )
-def test_find_issue_by_oversized_allocation(symbol, expected):
-    backtrace = (
-        "seastar::memory::cpu_pages::warn_large_allocation(unsigned long) at ./seastar/src/core/memory.cc:865\n"
-        f"(inlined by) {symbol}(utils::tagged_uuid<locator::host_id_tag>, "
-        "utils::chunked_vector<gms::gossip_digest, 131072ul>) at ./gms/gossiper.cc:389\n"
-        "gms::gossiper::handle_ack_msg(utils::tagged_uuid<locator::host_id_tag>, gms::gossip_digest_ack) "
-        "at ./gms/gossiper.cc:334\n"
+def test_topology_barrier_stall_line_matching_follows_enabled_flag(enabled, expected_type, expected_severity):
+    """A stall line is matched as a stall event only when enabled; otherwise it is suppressed as a warning."""
+    line = (
+        "2026-05-12T12:15:59.522+00:00 node-6 !WARNING | scylla[6531]: [shard 13:sl:d] "
+        "token_metadata - topology version 1372 held for 4.567 [s] past expiry, released at: 0x194b7ff"
     )
 
-    assert (
-        FindIssuePerBacktrace().find_issue(backtrace_type="OVERSIZED_ALLOCATION", decoded_backtrace=backtrace)
-        == expected
-    )
+    matched = next(event for pattern, event in get_system_error_events_patterns(enabled) if pattern.search(line))
+
+    assert matched.type == expected_type
+    assert matched.severity == expected_severity
 
 
 def test_kernel_callstack_severity():
@@ -193,21 +208,30 @@ def test_drop_table_during_repair_gate_closed_line_matches_database_error():
         "it will be unlinked..."
     )
 
-    matched_event = None
-    for pattern, event in SYSTEM_ERROR_EVENTS_PATTERNS:
-        if pattern.search(line):
-            matched_event = event
-            break
+    matched_event = find_log_event(SYSTEM_ERROR_EVENTS_PATTERNS, line)
 
     assert matched_event is not None
     assert matched_event.type == DatabaseLogEvent.DATABASE_ERROR.type
 
 
+def test_find_log_event_first_matching_pattern_wins():
+    """Overlapping patterns yield exactly one event per line: the first one listed, never a later match."""
+    first, second = DatabaseLogEvent.NO_SPACE_ERROR(), DatabaseLogEvent.BAD_ALLOC()
+    patterns = [(re.compile("error"), first), (re.compile("error|alloc"), second)]
+
+    assert find_log_event(patterns, "an error happened") is first
+    assert find_log_event(patterns, "an alloc happened") is second
+
+
+def test_find_log_event_no_match_returns_none():
+    """A line matching no pattern produces no event, so callers publish nothing for it."""
+    patterns = [(re.compile("error"), DatabaseLogEvent.NO_SPACE_ERROR())]
+
+    assert find_log_event(patterns, "all fine") is None
+
+
 def _classify(line: str):
-    for pattern, event in SYSTEM_ERROR_EVENTS_PATTERNS:
-        if pattern.search(line):
-            return event
-    return None
+    return find_log_event(SYSTEM_ERROR_EVENTS_PATTERNS, line)
 
 
 def test_system_error_events_partitioned_by_log_level():
@@ -236,6 +260,18 @@ def test_info_level_runtime_error_line_is_suppressed():
     )
     event = _classify(line)
     assert event.type == DatabaseLogEvent.INFO.type
+    assert event.severity == Severity.SUPPRESS
+
+
+def test_raft_transfer_snapshot_not_implemented_line_is_suppressed():
+    """Real example (SCYLLADB-2565) that flooded a run with RUNTIME_ERROR/ERROR events."""
+    line = (
+        "2026-10-26T09:59:48.262 longevity-sc-verify-100gb-4h-sc-ver-db-node-affc9575-2  !ERR | scylla[9182]  "
+        "[shard 3: gms] raft - [sc-01be54c2-d122-11f1-932e-9f0ffe1c6b6f] Transferring snapshot to "
+        "db9778e7-b231-44bb-ab2e-83a355dd523a failed with: std::runtime_error (transfer_snapshot() not implemented)"
+    )
+    event = _classify(line)
+    assert event.type == DatabaseLogEvent.RAFT_TRANSFER_SNAPSHOT_NOT_IMPLEMENTED.type
     assert event.severity == Severity.SUPPRESS
 
 
@@ -271,6 +307,29 @@ def test_error_level_runtime_error_line_still_classified():
 )
 def test_info_level_lines_keep_lower_severity_classification(line, expected):
     assert _classify(line).type == expected.type
+
+
+def test_mutation_write_exception_line_is_paxos_timeout():
+    line = (
+        "2026-11-03T14:31:24.998 db-node-1 !ERR | scylla[1] [shard 0] storage_proxy - exception during mutation write "
+        "to 10.0.0.1: exceptions::mutation_write_failure_exception (Operation failed for ks.t - received 0 responses "
+        "and 1 failures from 1 CL=ONE.)"
+    )
+    assert _classify(line).type == DatabaseLogEvent.SYSTEM_PAXOS_TIMEOUT.type
+
+
+def test_backtrace_frame_with_mutation_write_type_name_is_not_paxos_timeout():
+    """A frame of a decoded task backtrace, e.g. of a "topology version N held for X s past expiry" warning,
+    names the exception type in a template argument list: that's not a write timeout and must not raise an event.
+    """
+    line = (
+        "seastar::internal::coroutine_traits_base<boost::outcome_v2::basic_result<"
+        "service::storage_proxy_coordinator_query_result, utils::exception_container<"
+        "exceptions::mutation_write_timeout_exception, exceptions::read_timeout_exception, "
+        "exceptions::read_failure_exception, exceptions::rate_limit_exception, exceptions::overloaded_exception, "
+        "exceptions::read_failure_exception_with_timeout>, utils::exception_container_throw_policy> >::promise_type"
+    )
+    assert _classify(line) is None
 
 
 NODE_NAME = "db-node-1"

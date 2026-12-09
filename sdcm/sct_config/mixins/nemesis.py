@@ -68,7 +68,10 @@ class NemesisConfigMixin(BaseModel):
         description="Multiply the list of nemesis to execute by the specified factor",
     )
     nemesis_seed: IntOrList = SctField(
-        description="""A seed number in order to repeat nemesis sequence as part of SisyphusMonkey""",
+        description="""Seed for the per-runner random generator (NemesisRunner.random) that drives the
+        disruption order, target node choice and every other random decision a nemesis makes, so a run
+        can be replayed. A single value is broadcast to all nemesis threads, a list maps one seed per
+        entry of nemesis_class_name. 0 is a valid seed. Unset: a seed is picked per thread and logged.""",
     )
     nemesis_exclude_list: StringOrList = SctField(
         description="""List of nemesis class names to hold out of the run, by name rather than by flag.

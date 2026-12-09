@@ -5,7 +5,9 @@ import os
 import pytest
 
 from sdcm.sct_config import AWS_SUPPORTED_REGIONS
-from sdcm.utils.minicloud import (
+from sdcm.sct_config.types import positive_int_auto_or_none
+from sdcm.utils.minicloud.config import (
+    AUTO_SIZE_PARAMS,
     MINICLOUD_CONTAINER_NAME,
     MINICLOUD_DEFAULT_REGION,
     MINICLOUD_GCP_PROJECT_DEFAULT,
@@ -16,13 +18,14 @@ from sdcm.utils.minicloud import (
     MinicloudError,
     default_minicloud_image,
 )
+from sdcm.utils.minicloud.endpoint import MINICLOUD_PORT
 
-DEFAULT_BUCKETS = ["scylla-qa-keystore", "cloudius-jenkins-test", "downloads.scylladb.com"]
+DEFAULT_BUCKETS = ["scylla-qa-keystore", "cloudius-jenkins-test", "downloads.scylladb.com", "scylla-qa-team"]
 
 
 def test_minicloud_config_defaults():
     config = MinicloudConfig()
-    assert config.port == 5000
+    assert config.port == MINICLOUD_PORT
     assert config.lightweight is True
     assert config.lightweight_memory == MINICLOUD_LIGHTWEIGHT_MEMORY_DEFAULT
     assert config.s3_passthrough_buckets == DEFAULT_BUCKETS
@@ -40,7 +43,7 @@ def test_default_minicloud_image_comes_from_values_file():
 def test_minicloud_config_from_env_defaults():
     config = MinicloudConfig.from_env()
     assert config.docker_image == default_minicloud_image()
-    assert config.port == 5000
+    assert config.port == MINICLOUD_PORT
     assert config.lightweight is True
     assert config.lightweight_memory == MINICLOUD_LIGHTWEIGHT_MEMORY_DEFAULT
     assert config.s3_passthrough_buckets == DEFAULT_BUCKETS
@@ -64,7 +67,7 @@ def test_minicloud_config_ignores_bare_minicloud_env_vars(monkeypatch):
 
     config = MinicloudConfig.from_env()
     assert config.docker_image == default_minicloud_image()
-    assert config.port == 5000
+    assert config.port == MINICLOUD_PORT
     assert config.lightweight is True
     assert config.lightweight_memory == MINICLOUD_LIGHTWEIGHT_MEMORY_DEFAULT
     assert config.regions == AWS_SUPPORTED_REGIONS
@@ -75,7 +78,8 @@ def test_minicloud_lightweight_memory_default_can_start_scylla():
     """Scylla terminates below 1 GiB/shard, and the guest OS eats ~1.7 GiB of the VM.
 
     A default that cannot boot scylla-server is a silent trap: the image starts scylla on
-    first boot, long before SCT could apply append_scylla_args or developer_mode.
+    first boot, long before SCT could apply append_scylla_args, and minicloud runs Scylla in
+    production mode, where the check is fatal.
     """
     gib = float(MINICLOUD_LIGHTWEIGHT_MEMORY_DEFAULT.removesuffix("GiB"))
     assert gib >= 3.0, f"{MINICLOUD_LIGHTWEIGHT_MEMORY_DEFAULT} leaves under 1 GiB/shard for scylla"
@@ -107,7 +111,8 @@ def test_minicloud_config_empty_image_params_do_not_blank_default():
 
 def test_minicloud_config_port_follows_endpoint_url(monkeypatch):
     """The port derives only from the resolved endpoint — a custom-port endpoint must
-    drive the manager's port instead of being overwritten by a rebuilt localhost:5000."""
+    drive the manager's port instead of being overwritten by a rebuilt localhost:5000.
+    """
     config = MinicloudConfig.from_env(params={"minicloud_endpoint_url": "http://localhost:6000"})
     assert config.port == 6000
 
@@ -116,7 +121,7 @@ def test_minicloud_config_port_follows_endpoint_url(monkeypatch):
 
 
 def test_minicloud_config_prepares_all_supported_regions_by_default():
-    """minicloud scopes resources per region, so every region a test might use must exist."""
+    """Minicloud scopes resources per region, so every region a test might use must exist."""
     config = MinicloudConfig.from_env()
     assert config.regions == AWS_SUPPORTED_REGIONS
     assert "eu-west-1" in config.regions
@@ -177,6 +182,18 @@ def test_minicloud_config_lightweight_params_are_honoured():
     )
     assert config.lightweight is True
     assert config.lightweight_memory == "6GiB"
+
+
+def test_minicloud_config_monitor_gets_db_size_with_manager():
+    """Scylla Manager keeps its data in a local Scylla on the monitor, which does not start in 2GiB."""
+    config = MinicloudConfig.from_env(
+        params={
+            "use_mgmt": True,
+            "minicloud_lightweight_memory_monitor": "2GiB",
+            "minicloud_lightweight_vcpus_monitor": 1,
+        }
+    )
+    assert config.lightweight_flag_values() == ("4GiB", "1")
 
 
 def test_minicloud_config_lightweight_can_be_disabled_by_param():
@@ -337,3 +354,13 @@ def test_minicloud_error_preserves_message():
     msg = "KVM not available on this host"
     err = MinicloudError(msg)
     assert str(err) == msg
+
+
+def test_minicloud_config_builds_with_unresolved_auto():
+    config = MinicloudConfig.from_env(params=dict.fromkeys(AUTO_SIZE_PARAMS, "auto"))
+    assert config.unresolved_auto is True
+    assert (config.lightweight_memory, config.lightweight_vcpus, config.lightweight_vcpus_loader) == ("4GiB", 1, None)
+
+
+def test_vcpu_knobs_accept_auto_in_any_case():
+    assert positive_int_auto_or_none(" AUTO ") == "auto"

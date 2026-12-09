@@ -6,14 +6,14 @@ set -euo pipefail
 # ── 1. Install uv ────────────────────────────────────────────────────────
 if ! command -v uv &>/dev/null; then
     echo "Installing uv..."
-    curl -LsSf https://astral.sh/uv/0.12.23/install.sh | sh
+    curl -LsSf https://astral.sh/uv/0.13.8/install.sh | sh
     export PATH="$HOME/.local/bin:$PATH"
 fi
 
 echo "uv version: $(uv --version)"
 
 # ── 2. Install managed Python ────────────────────────────────────────────
-PYTHON_VERSION=$(cat .python-version 2>/dev/null || echo "3.14")
+PYTHON_VERSION=$(cat .python-version)
 echo "Installing Python $PYTHON_VERSION..."
 uv python install "$PYTHON_VERSION"
 

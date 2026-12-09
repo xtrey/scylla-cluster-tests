@@ -118,6 +118,23 @@ ssh -i ~/.ssh/scylla_test_id_ed25519 ubuntu@44.192.58.53
 # keep in mind the user name and key, can be different between backend or between tests
 ```
 
+## How can I open Grafana of a running test ?
+
+On GCE, Azure and OCI, monitor nodes are reachable only through the SCT network (CVE-2026-98432, SCT-1412).
+On GCE a monitor keeps its external IP, but the firewall opens only port 3000 on it.
+Reach Grafana and Prometheus with an SSH tunnel through the bastion or the SCT runner:
+
+```bash
+# Grafana, prints the local URL to open (http://127.0.0.1:<local port>)
+hydra tunnel --test-id <test_id> --port 3000 <monitor node name>
+
+# Prometheus
+hydra tunnel --test-id <test_id> --port 9090 <monitor node name>
+```
+
+`hydra tunnel` supports AWS, GCE, Azure and OCI. For a test that already finished, use
+`hydra investigate show-monitor <test_id>`.
+
 ## How can I clear monitoring stack create by `hydra investigate show-monitor`
 
 ```bash
@@ -134,6 +151,26 @@ hydra upload --test-id <uuid> path/to/file
 ```
 
 In case you don't want to report to Argus / Argus is missing the test run for this id you can use `--no-use-argus` to skip that part.
+
+
+## Where are Scylla coredumps from a test run, and how do I download them?
+
+SCT uploads every coredump from the DB and loader nodes to `gs://scylla-sct-coredumps`. The
+`CoreDumpEvent` in the run (and in Argus) has the download link and the exact commands, for example:
+```bash
+gcloud auth login   # once, with your @scylladb.com account
+gsutil cp gs://scylla-sct-coredumps/<core-id>/<core-file>.zst .
+unzstd <core-file>.zst
+```
+Anyone with a ScyllaDB Google account can read the bucket, from `gsutil` or by opening the
+`https://storage.cloud.google.com/...` link in a browser. Coredumps are kept for 90 days; they move to a
+cheaper storage class after 14 days, which adds a small fee per download.
+
+Runs without SCT credentials (local runs, or your own cloud credentials) can't sign the upload, and send
+coredumps to `gs://upload.scylladb.com` instead, which keeps them only 14 days.
+
+The bucket and its retention are set up by `hydra prepare-global-resources`; its `--coredump-*` options
+set the region and the retention (`configure_coredump_bucket` in `sdcm/utils/gce_utils.py`).
 
 
 ## How to open a coredump from sct test run (python) ?

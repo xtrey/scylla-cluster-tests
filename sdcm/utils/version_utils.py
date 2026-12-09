@@ -12,30 +12,30 @@
 # Copyright (c) 2020 ScyllaDB
 
 import json
-import re
-import os
 import logging
+import os
+import re
+from collections import defaultdict, namedtuple
 from dataclasses import dataclass
 from enum import Enum, auto
-from string import Template
-from typing import List, Optional, Literal
-from collections import namedtuple, defaultdict
-from urllib.parse import urlparse
 from functools import lru_cache, wraps
+from string import Template
+from typing import List, Literal, Optional
+from urllib.parse import urlparse
 
-import yaml
 import boto3
-import requests
 import dateutil.parser
-from mypy_boto3_s3 import S3Client
+import requests
+import yaml
 from botocore import UNSIGNED
 from botocore.client import Config
-from sdcm.utils.repo_parser import Parser
+from mypy_boto3_s3 import S3Client
 
-from sdcm.utils.aws_utils import DEFAULT_AWS_REGION
-from sdcm.utils.parallel_object import ParallelObject
 from sdcm.sct_events.system import ScyllaRepoEvent
+from sdcm.utils.aws_utils import DEFAULT_AWS_REGION
 from sdcm.utils.features import get_enabled_features
+from sdcm.utils.parallel_object import ParallelObject
+from sdcm.utils.repo_parser import Parser
 from sdcm.utils.session import create_retry_session
 
 # Examples of ScyllaDB version strings:
@@ -98,6 +98,10 @@ RELEASE_VERSION_RE = re.compile(r"^(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+
 
 # A short version that names a line rather than a build: 2025.4, 2025.4.0, 5.2.1
 SIMPLE_VERSION_RE = re.compile(r"^(?P<major>\d+)\.(?P<minor>\d+)(?:\.\d+)?$")
+
+# A release candidate named without its build: 2026.4.0-rc1, as promote-release passes it.
+# Also accepts the `~` and `.` separators: 2026.4.0~rc1, 2026.4.0.rc1
+RC_SHORT_VERSION_RE = re.compile(r"^(?P<major>\d+)\.(?P<minor>\d+)\.\d+[.~-]rc\d+$")
 
 # branch:qualifier, as accepted by the trigger matrix: master:latest, branch-2019.1:all
 BRANCH_VERSION_RE = re.compile(r"^(?P<branch>[a-zA-Z0-9._-]+):(?P<qualifier>.+)$")
@@ -602,7 +606,6 @@ def get_scylla_docker_repo_from_version(scylla_version: str):
 
     :return: scylla docker repo
     """
-
     # scylla_version can take on a variety of formats, so try to match non-standard/non-semver first
     if scylla_version in ("latest", "master:latest"):
         return "scylladb/scylla-nightly"
@@ -737,7 +740,6 @@ def get_specific_tag_of_docker_image(docker_repo: str, architecture: Literal["x8
     :return: docker image tag string if found
     :raises ValueError: if docker repo is not supported or tag info cannot be found
     """
-
     if docker_repo != "scylladb/scylla-nightly":
         raise ValueError(f"SCT doesn't support getting latest from {docker_repo}")
 
@@ -899,6 +901,7 @@ class scylla_versions:
         - Can't work with 'static' and 'class' methods. Only 'class instance' ones.
         - Depends on the 'params', 'cluster.params' or 'runner.cluster.params' attributes presence
           which store SCT configuration.
+
     Example:
         # Having "scylla_version" be set to "4.4.4" in the sct config
 
@@ -1026,7 +1029,7 @@ _S3_SCYLLA_REPOS_CACHE = defaultdict(dict)
 
 def get_s3_scylla_repos_mapping(dist_type="centos", dist_version=None):
     """
-    get the mapping from version prefixes to rpm .repo or deb .list files locations
+    Get the mapping from version prefixes to rpm .repo or deb .list files locations
 
     :param dist_type: which distro to look up centos/ubuntu/debian
     :param dist_version: family name of the distro version

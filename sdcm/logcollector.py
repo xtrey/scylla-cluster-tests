@@ -11,74 +11,87 @@
 #
 # Copyright (c) 2020 ScyllaDB
 
-import os
-import json
-import re
-import time
-import shutil
-import fnmatch
-import logging
 import datetime
+import fnmatch
+import json
+import logging
+import os
+import re
+import shutil
 import tempfile
+import time
 import traceback
 import urllib.parse
 from collections import OrderedDict
-from typing import Optional, Tuple, List
-from pathlib import Path
-from functools import cached_property
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import cached_property
+from pathlib import Path
+from typing import List, Optional, Tuple
 
 import requests
-from invoke.exceptions import UnexpectedExit, Failure as InvokeFailure
 from botocore.exceptions import ClientError
+from invoke.exceptions import Failure as InvokeFailure
+from invoke.exceptions import UnexpectedExit
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 import sdcm.monitorstack.ui as monitoring_ui
+from sdcm.db_stats import PrometheusDBStats
+from sdcm.keystore import KeyStore
+from sdcm.localhost import LocalHost
 from sdcm.paths import (
-    SCYLLA_YAML_PATH,
-    SCYLLA_PROPERTIES_PATH,
     SCYLLA_MANAGER_AGENT_YAML_PATH,
     SCYLLA_MANAGER_YAML_PATH,
+    SCYLLA_PROPERTIES_PATH,
+    SCYLLA_YAML_PATH,
 )
 from sdcm.provision import provisioner_factory
 from sdcm.provision.network_configuration import ssh_connection_ip_type
 from sdcm.provision.provisioner import ProvisionerError
-from sdcm.remote import RemoteCmdRunnerBase, LocalCmdRunner
+from sdcm.remote import LocalCmdRunner, RemoteCmdRunnerBase
 from sdcm.remote.libssh2_client import UnexpectedExit as Libssh2_UnexpectedExit
-from sdcm.db_stats import PrometheusDBStats
+from sdcm.remote.libssh2_client.exceptions import Failure as Libssh2_Failure
 from sdcm.sct_events.events_device import EVENTS_LOG_DIR, RAW_EVENTS_LOG
 from sdcm.test_config import TestConfig
+from sdcm.utils.aws_ssm_runner import SSMCommandRunner
+from sdcm.utils.baremetal_hosts import host_ssh_address
 from sdcm.utils.common import (
     S3Storage,
-    list_instances_aws,
-    list_instances_gce,
-    remove_files,
-    get_testrun_dir,
-    search_test_id_in_latest,
+    create_remote_storage_dir,
     filter_aws_instances_by_type,
     filter_gce_instances_by_type,
     gce_meta_to_dict,
     get_sct_root_path,
+    get_testrun_dir,
+    list_instances_aws,
+    list_instances_gce,
     normalize_ipv6_url,
-    create_remote_storage_dir,
+    remove_files,
+    search_test_id_in_latest,
 )
-from sdcm.utils.parallel_object import ParallelObject
 from sdcm.utils.context_managers import environment
-from sdcm.utils.distro import Distro
 from sdcm.utils.decorators import retrying
-from sdcm.utils.grafana_api import GRAFANA_ANNOTATIONS_API_PATH, GRAFANA_SEARCH_API_PATH
+from sdcm.utils.distro import Distro
 from sdcm.utils.docker_utils import get_docker_bridge_gateway
+from sdcm.utils.gce_utils import gce_private_addresses, gce_public_addresses
+from sdcm.utils.grafana_api import GRAFANA_ANNOTATIONS_API_PATH, GRAFANA_SEARCH_API_PATH
 from sdcm.utils.k8s import KubernetesOps
+from sdcm.utils.parallel_object import ParallelObject
 from sdcm.utils.s3_remote_uploader import upload_remote_files_directly_to_s3
-from sdcm.utils.gce_utils import gce_public_addresses, gce_private_addresses
-from sdcm.localhost import LocalHost
-from sdcm.cloud_api_client import ScyllaCloudAPIClient
-from sdcm.utils.aws_ssm_runner import SSMCommandRunner
-from sdcm.keystore import KeyStore
-from sdcm.remote.libssh2_client.exceptions import Failure as Libssh2_Failure
+from sdcm.xcloud.api_client import ScyllaCloudAPIClient
 
 LOGGER = logging.getLogger(__name__)
+
+# SSH state of the node whose logs this thread collects, checked once per node:
+# on a node without SSH each is_up() waits 30s, and every log entity used to ask again.
+_NODE_SSH_UP: ContextVar[bool | None] = ContextVar("node_ssh_up", default=None)
+
+
+def _node_ssh_up(node) -> bool:
+    if (ssh_up := _NODE_SSH_UP.get()) is None:
+        ssh_up = node.remoter.is_up()
+    return ssh_up
 
 
 def _create_retry_session(retries: int = 3) -> requests.Session:
@@ -387,6 +400,62 @@ class DirLog(FileLog):
         )
 
 
+class RemoteDirArchiveLog(BaseLogEntity):
+    """Archive a directory that lives on the remote node and fetch the archive.
+
+    Neither of the other entities can do this: `DirLog` only copies directories that
+    are already on the local side, and `CommandLog` cannot carry a binary payload,
+    since `collect_log_remotely()` merges stderr into the output file. The archiving
+    runs under sudo, so a directory written by a root-owned service can be collected.
+
+    Usage example:
+        RemoteDirArchiveLog(name="perf-data", remote_dir="/var/log/scylla-perf")
+    """
+
+    collect_timeout = 600
+
+    def __init__(self, name: str, remote_dir: str, **kwargs):
+        super().__init__(name=name, **kwargs)
+        self.remote_dir = remote_dir.rstrip("/")
+
+    def collect(self, node, local_dst, remote_dst=None, local_search_path=None) -> Optional[str]:
+        if not node or not node.remoter or remote_dst is None:
+            return None
+
+        # one root command tells both whether there is anything to collect and how much: `find`
+        # fails on a missing directory and prints nothing for an empty one, which is the normal
+        # state of a node where the service never ran (the package creates the directory)
+        listing = node.remoter.sudo(
+            f"find '{self.remote_dir}' -type f -printf '%s\\n'", ignore_status=True, verbose=False
+        )
+        sizes = [int(size) for size in listing.stdout.split()] if listing.ok else []
+        if not sizes:
+            LOGGER.debug("Nothing to collect: `%s' is missing or empty on %s", self.remote_dir, node.name)
+            return None
+        LOGGER.info(
+            "Collecting `%s' from %s (%d files, %.1f MiB)",
+            self.remote_dir,
+            node.name,
+            len(sizes),
+            sum(sizes) / 2**20,
+        )
+
+        # the archive goes to the node's remote storage dir: the login user cannot write
+        # next to the source, and the source itself is owned by root
+        archive = LogCollector.archive_log_remotely(
+            node=node,
+            log_filename=self.remote_dir,
+            archive_name=self.name,
+            archive_dst=remote_dst,
+            use_sudo=True,
+        )
+        if not archive:
+            return None
+
+        LogCollector.receive_log(node=node, remote_log_path=archive, local_dir=local_dst, timeout=self.collect_timeout)
+        return str(Path(local_dst) / os.path.basename(archive))
+
+
 class PrometheusSnapshots(BaseMonitoringEntity):
     """Get Prometheus snapshot entity
 
@@ -603,8 +672,6 @@ class GrafanaEntity(BaseMonitoringEntity):
             # set test start time previous 6 hours
             test_start_time = time.time() - (6 * 3600)
         self.start_time = str(test_start_time).split(".", maxsplit=1)[0] + "000"
-        extra = kwargs.pop("extra_entities", [])
-        self.grafana_dashboards = self.base_grafana_dashboards + extra
         super().__init__(*args, **kwargs)
 
     def get_version(self, node):
@@ -628,7 +695,7 @@ class GrafanaScreenShot(GrafanaEntity):
     @property
     def dashboards(self) -> list:
         """The static dashboards plus any panels configured via `grafana_screenshot_panels`."""
-        return list(self.grafana_dashboards) + list(self._params.get("grafana_screenshot_panels") or [])
+        return self.base_grafana_dashboards + list(self._params.get("grafana_screenshot_panels") or [])
 
     def get_grafana_screenshot(self, node, local_dst):
         """Take a screenshot of each configured Grafana dashboard (or panel) and return local paths."""
@@ -746,9 +813,11 @@ class LogCollector:
     def current_run(self):
         return LogCollector._current_run
 
-    def __init__(self, nodes, test_id, storage_dir, params):
+    def __init__(self, nodes, test_id, storage_dir, params, cluster_log_type: str | None = None):
         self.test_id = test_id
         self.nodes = nodes
+        if cluster_log_type:
+            self.cluster_log_type = cluster_log_type
         self.local_dir = self.create_local_storage_dir(storage_dir)
         self.params = params
         for entity in self.log_entities:
@@ -770,7 +839,7 @@ class LogCollector:
             path = node.name
         remote_dir = os.path.join(self.node_remote_dir, path)
 
-        if ssh_connected := node.remoter.is_up():
+        if ssh_connected := _node_ssh_up(node):
             try:
                 result = node.remoter.run(f"mkdir -p {remote_dir}", ignore_status=True)
 
@@ -785,10 +854,12 @@ class LogCollector:
                 ssm_result = ssm_runner.run(f"mkdir -p {remote_dir}", ignore_status=True)
                 ok = ssm_result.ok
                 if not ok:
-                    LOGGER.error("SSM command failed for instance %s: mkdir", node._instance.get("InstanceId"))
+                    LOGGER.error("SSM command failed for instance %s: mkdir", ssm_runner.instance_id)
 
-            except (ClientError, AttributeError) as e:
-                LOGGER.error("Failed to run SSM command: %s", e)
+            # Not only ClientError: botocore raises e.g. EndpointConnectionError, and an error here
+            # would stop the whole node collection, before the local files like console_output.log
+            except Exception as e:  # noqa: BLE001
+                LOGGER.error("Failed to run SSM command: %r", e)
                 remote_dir = self.node_remote_dir
         else:
             remote_dir = self.node_remote_dir
@@ -801,8 +872,9 @@ class LogCollector:
             return None, False
 
         is_file_remote = True
+        ok = False
 
-        if ssh_connected := node.remoter.is_up():
+        if ssh_connected := _node_ssh_up(node):
             try:
                 collect_log_command = f"{cmd} > '{log_filename}' 2>&1"
                 node.remoter.run(collect_log_command, ignore_status=True, verbose=True)
@@ -829,28 +901,48 @@ class LogCollector:
                 )
                 ok = ssm_result.ok
                 if not ssm_result.ok:
-                    LOGGER.error(
-                        "SSM command failed for instance %s: %s ", node._instance.get("InstanceId"), collect_log_command
-                    )
+                    LOGGER.error("SSM command failed for instance %s: %s ", ssm_runner.instance_id, collect_log_command)
                     return None, is_file_remote
-            except (ImportError, AttributeError, TypeError, ValueError, KeyError, IndexError) as e:
+            except (ClientError, ImportError, AttributeError, TypeError, ValueError, KeyError, IndexError) as e:
                 LOGGER.error("Failed to run SSM command: %s", e)
                 return None, is_file_remote
         return log_filename if ok else None, is_file_remote
 
     @staticmethod
-    def archive_log_remotely(node, log_filename: str, archive_name: Optional[str] = None) -> Optional[str]:
+    def archive_log_remotely(
+        node,
+        log_filename: str,
+        archive_name: Optional[str] = None,
+        archive_dst: Optional[str] = None,
+        use_sudo: bool = False,
+    ) -> Optional[str]:
+        """Archive a file or a directory on the remote node, by default next to the source.
+
+        archive_dst: put the archive there instead, for a source directory the login user
+                     cannot write next to (e.g. anything under /var/log).
+        use_sudo: archive as root, for a source written by a root-owned service.
+        """
         if not node.remoter:
             return None
-        archive_dir, log_filename = os.path.split(log_filename)
-        archive_name = os.path.join(archive_dir, archive_name or log_filename) + ".tar.zst"
+        source_dir, log_filename = os.path.split(log_filename)
+        archive_name = os.path.join(archive_dst or source_dir, archive_name or log_filename) + ".tar.zst"
         node.install_package("zstd", ignore_status=True)
-        if not node.remoter.run(
-            f"tar --zstd --warning=no-file-changed -cf '{archive_name}' -C '{archive_dir}' '{log_filename}'",
+        run_cmd = node.remoter.sudo if use_sudo else node.remoter.run
+        result = run_cmd(
+            f"tar --zstd --warning=no-file-changed -cf '{archive_name}' -C '{source_dir}' '{log_filename}'",
             ignore_status=True,
-        ).ok:
+        )
+        # GNU tar exits with 1 when a file changed while it was being read (the warning is
+        # silenced, the exit code is not) - e.g. a recording that is still being written.
+        # The archive is complete otherwise, and check_archive() below still verifies it.
+        if result.exit_status not in (0, 1):
             LOGGER.error("Unable to archive log `%s' to `%s'", log_filename, archive_name)
             return None
+        if use_sudo:
+            # sudo's tar leaves the archive owned by root, and it is verified and fetched
+            # as the login user - say so here, or the failure surfaces as a misleading archive error
+            if not node.remoter.sudo(f"chmod a+r '{archive_name}'", ignore_status=True).ok:
+                LOGGER.warning("Unable to make `%s' readable by the login user, fetching it will fail", archive_name)
         if not check_archive(node.remoter, archive_name):
             return None
         return archive_name
@@ -863,23 +955,36 @@ class LogCollector:
         return local_dir
 
     def collect_logs(self, local_search_path: Optional[str] = None) -> list[str]:
+        return self.collect_node_logs(local_search_path)
+
+    def collect_node_logs(self, local_search_path: Optional[str] = None) -> list[str]:
+        """Collect the logs of `self.nodes` only, without the subclasses' scan for inactive nodes."""
+
         def collect_logs_per_node(node):
             LOGGER.info("Collecting logs on host: %s", node.name)
-            remote_node_dir = self.create_remote_storage_dir(node)
-            local_node_dir = os.path.join(self.local_dir, node.name)
-            local_parent_dir = self.local_dir
-            for log_entity in self.log_entities:
-                try:
-                    log_entity.collect(
-                        node=node,
-                        local_dst=local_parent_dir if log_entity.collect_from_parent else local_node_dir,
-                        remote_dst=remote_node_dir,
-                        local_search_path=local_search_path,
-                    )
-                except Exception as details:  # noqa: BLE001
-                    LOGGER.error(
-                        "Error occured during collecting of %s on host: %s\n%s", log_entity.name, node.name, details
-                    )
+            # Set in the worker thread, so each node keeps its own answer
+            ssh_up_token = _NODE_SSH_UP.set(bool(node.remoter and node.remoter.is_up()))
+            try:
+                remote_node_dir = self.create_remote_storage_dir(node)
+                local_node_dir = os.path.join(self.local_dir, node.name)
+                local_parent_dir = self.local_dir
+                for log_entity in self.log_entities:
+                    try:
+                        log_entity.collect(
+                            node=node,
+                            local_dst=local_parent_dir if log_entity.collect_from_parent else local_node_dir,
+                            remote_dst=remote_node_dir,
+                            local_search_path=local_search_path,
+                        )
+                    except Exception as details:  # noqa: BLE001
+                        LOGGER.error(
+                            "Error occured during collecting of %s on host: %s\n%s",
+                            log_entity.name,
+                            node.name,
+                            details,
+                        )
+            finally:
+                _NODE_SSH_UP.reset(ssh_up_token)
 
         LOGGER.debug("Nodes list %s", [node.name for node in self.nodes])
 
@@ -889,9 +994,12 @@ class LogCollector:
         if workers_number := len(self.nodes):
             workers_number = min(workers_number, 30)
             try:
-                ParallelObject(self.nodes, num_workers=workers_number, timeout=self.collect_timeout).run(
+                results = ParallelObject(self.nodes, num_workers=workers_number, timeout=self.collect_timeout).run(
                     collect_logs_per_node, ignore_exceptions=True
                 )
+                for result in results:
+                    if result.exc:
+                        LOGGER.error("Failed to collect logs on host %s: %r", result.obj.name, result.exc)
             except Exception as details:  # noqa: BLE001
                 LOGGER.error("Error occured during collecting logs %s", details)
 
@@ -954,6 +1062,11 @@ class LogCollector:
             return None
 
 
+def cat_scylla_conf(path: str) -> str:
+    """`cat` a Scylla config file, falling back to the nonroot offline-install copy under ~/scylladb."""
+    return f"{{ cat {path} 2>/dev/null || cat ~/scylladb{path}; }}"
+
+
 class ScyllaLogCollector(LogCollector):
     """ScyllaDB cluster log collecting
 
@@ -989,13 +1102,9 @@ class ScyllaLogCollector(LogCollector):
         CommandLog(name="mem_info", command="cat /proc/meminfo"),
         CommandLog(name="interrupts", command="cat /proc/interrupts"),
         CommandLog(name="vmstat", command="cat /proc/vmstat"),
-        CommandLog(
-            name="scylla.yaml",
-            # Fixme: command=f'cat {self.add_install_prefix(SCYLLA_YAML_PATH)}'),
-            command=f"cat {SCYLLA_YAML_PATH}",
-        ),
+        CommandLog(name="scylla.yaml", command=cat_scylla_conf(SCYLLA_YAML_PATH)),
         CommandLog(name="coredumps.info", command="sudo coredumpctl info"),
-        CommandLog(name="io-properties.yaml", command="cat /etc/scylla.d/io_properties.yaml"),
+        CommandLog(name="io-properties.yaml", command=cat_scylla_conf("/etc/scylla.d/io_properties.yaml")),
         CommandLog(name="dmesg.log", command="sudo dmesg -P"),
         # a node which is up locally but unreachable for its peers and loaders (SCT-479) can
         # only be diagnosed with the netfilter rules and the routing state of the node at hand
@@ -1028,7 +1137,7 @@ class ScyllaLogCollector(LogCollector):
                 "sudo vector validate /etc/vector/vector.yaml )"
             ),
         ),
-        CommandLog(name="cassandra-rackdc.properties", command=f"cat {SCYLLA_PROPERTIES_PATH}"),
+        CommandLog(name="cassandra-rackdc.properties", command=cat_scylla_conf(SCYLLA_PROPERTIES_PATH)),
         CommandLog(name="scylla-manager-agent.yaml", command=f"cat {SCYLLA_MANAGER_AGENT_YAML_PATH}"),
         CommandLog(
             name="scylla-manager-agent.log",
@@ -1095,6 +1204,11 @@ class ScyllaLogCollector(LogCollector):
                 "|| true )"
             ),
         ),
+        # perf recordings of the scylla-perf-collector service (scylladb/scylladb#30076).
+        # `perf record --switch-output=1d` only finalizes a recording when it rotates or exits,
+        # so the run's own samples are readable here thanks to ClusterTester.stop_perf_collector(),
+        # which stops the service at the start of teardown - well before logs are collected.
+        RemoteDirArchiveLog(name="perf-data", remote_dir="/var/log/scylla-perf"),
     ]
 
     cmd = "test -f /etc/scylla/ssl_conf/{0} && cat /etc/scylla/ssl_conf/{0}"
@@ -1225,7 +1339,8 @@ def collect_diagnostic_data(node):
 def collect_log_entities(node, log_entities: List[BaseLogEntity]):
     """Collects diagnostics data from node - used during the test.
 
-    Log Entities should have unique names, otherwise won't be collected."""
+    Log Entities should have unique names, otherwise won't be collected.
+    """
     LOGGER.info("Collecting diagnostics data from: %s", node.name)
     if remote_node_dir := create_remote_storage_dir(node):
         for log_entity in log_entities:
@@ -1367,6 +1482,7 @@ class BaseSCTLogCollector(LogCollector):
         FileLog(name="scylla-migrate.log", search_locally=True),
         FileLog(name="argus.log", search_locally=True),
         FileLog(name="argus_replay_log_*.jsonl", search_locally=True),
+        FileLog(name="search_results.jsonl", search_locally=True),
         FileLog(name="actions.log", search_locally=True),
         FileLog(name=r"*debug.json", search_locally=True),
         FileLog(name="result_gradual_increase.log", search_locally=True),
@@ -1672,9 +1788,7 @@ class JepsenLogCollector(LogCollector):
 
 
 class SSTablesCollector(BaseSCTLogCollector):
-    """
-    Collect corrupted sstables from db node.
-    """
+    """Collect corrupted sstables from db node."""
 
     cluster_log_type = "corrupted-sstables"
     cluster_dir_prefix = "corrupted-sstables"
@@ -1794,7 +1908,6 @@ class Collector:
             test_dir {str} -- where to search and store log files (default: {None})
             params  {SCTConfiguration}  -- SCTConfiguration object (sdcm/sct_config.py)
         """
-
         self.base_dir = os.environ.get("HOME")
         self._test_id = test_id
         self.backend = params["cluster_backend"]
@@ -2032,7 +2145,7 @@ class Collector:
                         "key_file": f"~/.ssh/{instance.ssh_key_name}",
                     },
                     instance=instance,
-                    global_ip=instance.public_ip_address,
+                    global_ip=instance.public_ip_address or instance.private_ip_address,
                     tags=instance.tags,
                 )
                 for instance in instances.values()
@@ -2199,7 +2312,7 @@ class Collector:
             return
 
         user_credentials_path = self.params.get("user_credentials_path")
-        ip_type = ssh_connection_ip_type(self.params)
+        run_ip_type = ssh_connection_ip_type(self.params)
 
         node_types = {
             "db_nodes": ("db_cluster", "scylla-db"),
@@ -2211,22 +2324,25 @@ class Collector:
             node_config = baremetal_info.get(config_key, {})
             ssh_username = node_config.get("username", "root")
             node_list = node_config.get("node_list", [])
+            ip_type = node_config.get("ip_ssh_connections") or run_ip_type
 
             for idx, node_info in enumerate(node_list):
-                public_ip = node_info.get("public_ip")
                 private_ip = node_info.get("private_ip")
-                hostname = public_ip if ip_type == "public" else private_ip
-
-                if not hostname:
-                    LOGGER.warning("No %s IP found for baremetal node %s-%d, skipping", ip_type, config_key, idx)
+                public_ip = node_info.get("public_ip", private_ip)
+                # `private_ip` is required in the hosts config (`NodeInfo`): the run itself can't start without it, so
+                # a host with only a public address took no part in the run and has no logs to collect
+                if not private_ip and not node_info.get("access"):
+                    LOGGER.warning("No address found for baremetal node %s-%d, skipping", config_key, idx)
                     continue
 
                 node_name = f"{node_tag}-node-{self.test_id[:8]}-{idx}"
-                ssh_login_info = {
-                    "hostname": hostname,
-                    "user": ssh_username,
-                    "key_file": user_credentials_path,
-                }
+                ssh_login_info = {"user": ssh_username, "key_file": user_credentials_path}
+                try:
+                    ssh_login_info |= host_ssh_address(node_info, ip_type, self.localhost)
+                except Exception as exc:  # noqa: BLE001
+                    # A lab access lookup that fails loses this host's logs only, not the other hosts'
+                    LOGGER.warning("Can't reach baremetal node %s-%d, skipping: %s", config_key, idx, exc)
+                    continue
 
                 collecting_node = CollectingNode(
                     name=node_name,
@@ -2235,6 +2351,8 @@ class Collector:
                     global_ip=public_ip or private_ip,
                     tags={
                         **self.tags,
+                        # The monitor's install directory is named after the run (MonitorSetPhysical)
+                        "TestId": self.test_id,
                         "NodeType": node_tag,
                     },
                 )
@@ -2368,7 +2486,6 @@ class FailureStatisticsCollector(LogCollector):
 
 def check_archive(remoter, path: str) -> bool:
     """Ensure that given path is a good and not empty archive."""
-
     if path.endswith(".tar.gz"):
         cmd = f"tar tzf '{path}'"
     elif path.endswith(".tar.zst"):

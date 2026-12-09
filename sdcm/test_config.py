@@ -6,13 +6,12 @@ import os
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Dict, TYPE_CHECKING
+from typing import TYPE_CHECKING, Dict, Optional
 from uuid import uuid4
 
 import yaml
+
 from argus.client.sct.client import ArgusSCTClient
-
-
 from sdcm.keystore import KeyStore
 from sdcm.provision.common.configuration_script import ConfigurationScriptBuilder
 from sdcm.provision.common.utils import guest_firewall_needs_disabling
@@ -21,13 +20,13 @@ from sdcm.sct_events.argus import enable_argus_posting, start_posting_argus_even
 from sdcm.sct_events.system import TestFrameworkEvent
 from sdcm.utils.argus import Argus, ArgusError, ReplayOnlyArgusSCTClient, get_argus_client
 from sdcm.utils.ci_tools import get_job_name
-from sdcm.utils.net import get_my_ip
 from sdcm.utils.decorators import retrying
 from sdcm.utils.docker_utils import ContainerManager
 from sdcm.utils.get_username import get_username
 from sdcm.utils.ldap import LdapServerNotReady
 from sdcm.utils.metaclasses import Singleton
-from sdcm.utils.sct_agent_installer import generate_agent_api_key, save_agent_api_key, load_agent_api_key
+from sdcm.utils.net import get_my_ip
+from sdcm.utils.sct_agent_installer import generate_agent_api_key, load_agent_api_key, save_agent_api_key
 
 if TYPE_CHECKING:
     from sdcm.sct_config import SCTConfiguration
@@ -81,6 +80,7 @@ class TestConfig(metaclass=Singleton):
     _agent_api_key = None
 
     backup_azure_blob_credentials = {}
+    backup_oci_credentials = {}
 
     @classmethod
     def test_id(cls):
@@ -278,6 +278,10 @@ class TestConfig(metaclass=Singleton):
         cls.backup_azure_blob_credentials = KeyStore().get_backup_azure_blob_credentials()
 
     @classmethod
+    def set_backup_oci_credentials(cls) -> None:
+        cls.backup_oci_credentials = KeyStore().get_backup_oci_credentials()
+
+    @classmethod
     def reuse_cluster(cls, val=False):
         cls.REUSE_CLUSTER = val
 
@@ -436,16 +440,21 @@ class TestConfig(metaclass=Singleton):
         ).to_string()
 
     @classmethod
-    def get_logging_service_host_port(cls) -> tuple[str, int] | None:
+    def get_logging_service_host_port(cls, ip_ssh_connections: str | None = None) -> tuple[str, int] | None:
+        """Where a node sends its logs: the runner's address, or the node end of its reverse SSH tunnel.
+
+        :param ip_ssh_connections: how the runner reaches the node, defaults to the run's `ip_ssh_connections`
+        """
+        ip_ssh_connections = ip_ssh_connections or cls.IP_SSH_CONNECTIONS
         if cls.SYSLOGNG_ADDRESS:
-            if cls.IP_SSH_CONNECTIONS == "public":
+            if ip_ssh_connections == "public":
                 syslogng_host = "127.0.0.1"
                 syslogng_port = cls.SYSLOGNG_SSH_TUNNEL_LOCAL_PORT
             else:
                 syslogng_host, syslogng_port = cls.SYSLOGNG_ADDRESS  # pylint: disable=unpacking-non-sequence
             return syslogng_host, syslogng_port
         elif cls.VECTOR_ADDRESS:
-            if cls.IP_SSH_CONNECTIONS == "public":
+            if ip_ssh_connections == "public":
                 vector_host = "127.0.0.1"
                 vector_port = cls.VECTOR_SSH_TUNNEL_LOCAL_PORT
             else:

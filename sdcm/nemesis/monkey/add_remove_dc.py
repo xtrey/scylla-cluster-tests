@@ -1,5 +1,6 @@
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
+from functools import cached_property
 
 from sdcm.cluster import BaseNode
 from sdcm.exceptions import KillNemesis, UnsupportedNemesis
@@ -41,11 +42,10 @@ class AddRemoveDcNemesis(NemesisBaseClass):
         """Initialize new-datacenter state and keyspace defaults."""
         super().__init__(*args, **kwargs)
         self.new_nodes: list[BaseNode] = []
-        self.initial_dc_name: str = self.datacenters[0]
         self.new_ks_name: str = "keyspace_new_dc"
-        self.new_ks_rf: int = len(self.runner.cluster.racks)
 
     def precheck(self, node) -> str | None:
+        """Skip multi-region setups."""
         if self.runner.cluster.test_config.MULTI_REGION:
             return "Skipped for multi-dc scenario (https://github.com/scylladb/scylla-cluster-tests/issues/5369)"
         return None
@@ -56,7 +56,7 @@ class AddRemoveDcNemesis(NemesisBaseClass):
         if self.runner.cluster.is_features_enabled_on_node(
             node=self.runner.target_node, feature_list=["KEYSPACE_MULTI_RF_CHANGE"]
         ):
-            return 2
+            return 3
         return 1
 
     @property
@@ -70,7 +70,7 @@ class AddRemoveDcNemesis(NemesisBaseClass):
         return system_keyspaces
 
     @contextmanager
-    def temporary_system_keyspaces_network_topology_strategy(self) -> Iterator[None]:
+    def temporary_system_keyspaces_network_topology_strategy(self) -> Generator[None]:
         """Temporarily switch system keyspaces to NetworkTopologyStrategy."""
         with (
             temporary_replication_strategy_setter(self.runner.target_node) as ntrs_setter,
@@ -83,8 +83,45 @@ class AddRemoveDcNemesis(NemesisBaseClass):
                     ntrs_setter(**{keyspace: new_rs})
             yield
 
+    def _preserve_keyspaces_with_new_dc_replication(self, new_dc_setter: temporary_replication_strategy_setter) -> None:
+        """Add rollback records for keyspaces created while the temporary DC exists."""
+        new_dc_name = self.new_dc_name
+        if not new_dc_name:
+            return
+
+        try:
+            with self.runner.cluster.cql_connection_patient(self.runner.target_node) as session:
+                result = session.execute("SELECT keyspace_name, replication FROM system_schema.keyspaces")
+                keyspace_rows = result.current_rows
+        except Exception as exc:  # noqa: BLE001 - best-effort cleanup must not mask nemesis failure
+            self.runner.log.warning(f"Failed to discover keyspaces with replication to {new_dc_name}: {exc}")
+            return
+
+        for row in keyspace_rows:
+            keyspace = row.keyspace_name
+            replication = row.replication
+            self.runner.log.info(f"Found {keyspace=} with {replication=}")
+            if keyspace in new_dc_setter.preserved:
+                continue
+            if "NetworkTopologyStrategy" not in replication.get("class", ""):
+                continue
+            if new_dc_name not in replication:
+                continue
+
+            try:
+                strategy = ReplicationStrategy.get(self.runner.target_node, keyspace)
+                rollback_strategy = NetworkTopologyReplicationStrategy(
+                    **{**strategy.replication_factors_per_dc, new_dc_name: 0}
+                )
+            except Exception as exc:  # noqa: BLE001 - keep rollback of other keyspaces best-effort
+                self.runner.log.warning(f"Failed to preserve rollback strategy for keyspace {keyspace}: {exc}")
+                continue
+
+            self.runner.log.info(f"Preserve rollback strategy for keyspace {keyspace} with RF=0 in {new_dc_name}")
+            new_dc_setter.preserved[keyspace] = rollback_strategy
+
     @contextmanager
-    def temporary_new_dc_replication_factors(self) -> Iterator[None]:
+    def temporary_new_dc_replication_factors(self) -> Generator[None]:
         """Temporarily update replication factors for the new datacenter."""
         with (
             temporary_replication_strategy_setter(self.runner.target_node) as new_dc_setter,
@@ -104,12 +141,25 @@ class AddRemoveDcNemesis(NemesisBaseClass):
                     )
                     new_dc_setter.preserved[keyspace] = rollback_strategy
 
-            yield
+            try:
+                yield
+            finally:
+                self._preserve_keyspaces_with_new_dc_replication(new_dc_setter)
 
     @property
     def datacenters(self) -> list[str]:
         """Return datacenter names currently reported by nodetool status."""
         return list(self.runner.tester.db_cluster.get_nodetool_status().keys())
+
+    @cached_property
+    def new_ks_rf(self) -> int:
+        """Return the replication factor of the new keyspace, looked up on first use."""
+        return len(self.runner.cluster.racks)
+
+    @cached_property
+    def initial_dc_name(self) -> str:
+        """Return the first datacenter that is not the temporary nemesis datacenter, looked up on first use."""
+        return next(dc for dc in self.datacenters if not dc.endswith("_nemesis_dc"))
 
     @property
     def new_dc_name(self) -> str | None:
@@ -283,7 +333,7 @@ class AddRemoveDcNemesis(NemesisBaseClass):
                 self.decommission_new_nodes()
 
     def disrupt(self) -> None:
-        """Execute the add/remove datacenter nemesis workflow."""
+        """Add a new datacenter, rebuild and repair it, verify multi-DC reads and writes, then decommission it."""
         if self.runner.tester.prepare_phase_active.is_set():
             raise UnsupportedNemesis(
                 "Skipped during prepare phase, due to stress commands potentially writing to the new DC."

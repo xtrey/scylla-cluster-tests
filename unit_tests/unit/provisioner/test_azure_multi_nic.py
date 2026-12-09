@@ -130,6 +130,16 @@ def test_each_nic_lands_in_its_own_subnet(make_provisioner):
     assert subnets == ["default", "nic1", "nic2"]
 
 
+def test_subnets_keep_default_outbound_access(make_provisioner, azure_service):
+    """A private subnet would cut nodes without a public IP off the internet."""
+    provisioner = make_provisioner(2)
+    provisioner.get_or_create_instance(definition("outbound-vm"), PricingModel.ON_DEMAND)
+
+    for subnet_name in ("default", "nic1"):
+        subnet = azure_service.network.subnets.get(provisioner.resource_group_name, "default", subnet_name)
+        assert subnet.default_outbound_access is True
+
+
 def test_public_ip_is_attached_to_the_primary_nic_only(make_provisioner):
     provisioner = make_provisioner(2)
     instance = provisioner.get_or_create_instance(definition("public-ip-vm"), PricingModel.ON_DEMAND)
@@ -354,7 +364,8 @@ class TestMonitoringConnectivity:
 
     def test_every_subnet_carries_the_scylla_security_group(self, make_provisioner, azure_service):
         """Prometheus scrapes a DB node on the address scylla_network_config picks, which may be on
-        a secondary subnet - so the open-ports rules must apply there too, not only on 'default'."""
+        a secondary subnet - so the open-ports rules must apply there too, not only on 'default'.
+        """
         provisioner = make_provisioner(3)
         provisioner.get_or_create_instance(definition("nsg-vm"), PricingModel.ON_DEMAND)
         resource_group = provisioner.resource_group_name
@@ -379,3 +390,24 @@ class TestMonitoringConnectivity:
             return nic.ip_configurations[0].subnet.id.split("/subnets/")[0]
 
         assert vnet_of(db_node.name) == vnet_of(monitor.name)
+
+
+def test_minicloud_vnet_subnets_are_carved_from_the_emulated_range(make_provisioner, azure_service, monkeypatch):
+    monkeypatch.setattr(azure_service, "minicloud_endpoint", "https://localhost:5443")
+    provisioner = make_provisioner(1)
+    provisioner.get_or_create_instances([definition("node-1")])
+    vnet_name = provisioner._vnet_provider.get_or_create().name  # noqa: SLF001
+    subnet = azure_service.network.subnets.get(provisioner._resource_group_name, vnet_name, "default")  # noqa: SLF001
+    assert subnet.address_prefix == "10.180.0.0/24"
+
+
+def test_real_cloud_vnet_keeps_the_real_range_under_minicloud(make_provisioner, azure_service, monkeypatch):
+    """The sct-runner is created on real Azure by a process that has SCT_MINICLOUD_ENDPOINT_URL set:
+    an emulated range there would shadow the guests' TUN route on the runner.
+    """
+    monkeypatch.setenv("SCT_MINICLOUD_ENDPOINT_URL", "http://localhost:5000")
+    provisioner = make_provisioner(1)
+    provisioner.get_or_create_instances([definition("node-1")])
+    vnet_name = provisioner._vnet_provider.get_or_create().name  # noqa: SLF001
+    subnet = azure_service.network.subnets.get(provisioner._resource_group_name, vnet_name, "default")  # noqa: SLF001
+    assert subnet.address_prefix == "10.0.0.0/24"

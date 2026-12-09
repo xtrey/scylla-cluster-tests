@@ -11,12 +11,12 @@
 #
 # Copyright (c) 2025 ScyllaDB
 
-"""
-Unit tests for AWS SSM Runner module.
-"""
+"""Unit tests for AWS SSM Runner module."""
+
+from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
-from unittest.mock import patch, MagicMock, mock_open
+
 from sdcm.utils.aws_ssm_runner import SSMCommandRunner
 
 

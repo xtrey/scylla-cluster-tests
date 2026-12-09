@@ -17,23 +17,24 @@ from typing import Any
 
 from sdcm.provision.common.builders import AttrBuilder
 from sdcm.provision.common.utils import (
-    configure_sshd_script,
-    disable_firewall,
-    restart_sshd_service,
+    VECTOR_TARGET_FUNCTION,
+    apply_cve_2026_98432_mitigation,
     configure_backoff_timeout,
-    update_repo_cache,
-    install_syslogng_service,
-    configure_syslogng_target_script,
-    restart_syslogng_service,
-    install_syslogng_exporter,
-    disable_daily_apt_triggers,
+    configure_sshd_script,
     configure_syslogng_destination_conf,
     configure_syslogng_file_source,
-    install_vector_service,
+    configure_syslogng_target_script,
     define_vector_target_function,
+    disable_daily_apt_triggers,
+    disable_firewall,
     install_docker_service,
+    install_syslogng_exporter,
+    install_syslogng_service,
+    install_vector_service,
     minify_shell_script,
-    VECTOR_TARGET_FUNCTION,
+    restart_sshd_service,
+    restart_syslogng_service,
+    update_repo_cache,
 )
 from sdcm.provision.user_data import CLOUD_INIT_SCRIPTS_PATH
 from sdcm.utils.sct_agent_installer import install_agent_script
@@ -56,6 +57,8 @@ class ConfigurationScriptBuilder(AttrBuilder, metaclass=abc.ABCMeta):
     install_agent: bool = False
     # off by default: the callers which build a boot script decide, from the backend
     disable_guest_firewall: bool = False
+    # off for a host shared with other jobs: nothing turns its apt-daily timers back on after the run
+    disable_apt_triggers: bool = True
 
     def to_string(self) -> str:
         script = self._start_script()
@@ -126,6 +129,8 @@ class ConfigurationScriptBuilder(AttrBuilder, metaclass=abc.ABCMeta):
             # first thing on the node: an image whose firewall accepts nothing but SSH looks
             # exactly like a broken network to everything that comes after (SCT-479)
             script += disable_firewall()
+        # after the firewall is down, and before the re-run exits below: it has to run on every boot path
+        script += apply_cve_2026_98432_mitigation()
 
         script += configure_backoff_timeout()
         if self.logs_transport == "syslog-ng":
@@ -137,7 +142,8 @@ class ConfigurationScriptBuilder(AttrBuilder, metaclass=abc.ABCMeta):
             script += self._skip_if_already_run_syslogng()
         if self.logs_transport == "vector":
             script += self._skip_if_already_run_vector()
-        script += disable_daily_apt_triggers()
+        if self.disable_apt_triggers:
+            script += disable_daily_apt_triggers()
         if self.logs_transport == "syslog-ng":
             script += update_repo_cache()
             script += install_syslogng_service()

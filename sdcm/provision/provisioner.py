@@ -15,20 +15,13 @@ from abc import ABC
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import List, Dict
+from typing import Dict, List
 
 from invoke import Result
 
 from sdcm.keystore import SSHKey
 from sdcm.provision.user_data import UserDataObject
-
-
-class VmArch(Enum):
-    X86 = "x86_64"
-    ARM = "aarch64"
-
-    def __str__(self):
-        return self.value
+from sdcm.utils.vm_arch import VmArch
 
 
 @dataclass
@@ -91,7 +84,28 @@ class InstanceConfigurationError(ProvisionUnrecoverableError):
     """Raised when the requested instance configuration itself is invalid (e.g. a disk type the
     machine type does not support). Deliberately *not* a `ProvisionError`, so the provisioning
     retry in `sdcm.sct_provision.instances_provider` does not re-issue a request that can only
-    fail again, in this or any other zone/region."""
+    fail again, in this or any other zone/region.
+    """
+
+
+class InstanceNameTakenError(InstanceConfigurationError):
+    """Raised when GCE rejects a create because a VM with that name already exists.
+
+    Names are unique across a project's zones, so a VM left over from an earlier attempt blocks the
+    name in every zone and region: retrying the same request a few seconds later can only fail again.
+    """
+
+
+class ZeroQuotaError(InstanceConfigurationError):
+    """Raised when the cloud rejects the request on a quota whose limit is 0 in the region.
+
+    Unlike a quota that is used up, a zero limit is never freed by waiting or by another zone of
+    the same region; only a quota grant or another region fixes it. It is an
+    `InstanceConfigurationError` so that it fails at once: it is never retried, moved to another
+    zone, sent to the on-demand last resort, or softened into a nemesis skip. GCE region fallback
+    is the one place that acts on it, by moving the cluster to another region (see
+    `sdcm.provision.gce.region_fallback.is_region_relocation_error`).
+    """
 
 
 class ProvisionerError(Exception):
@@ -124,14 +138,16 @@ class VmInstance:
     private_dns_name: str | None = None
 
     def terminate(self, wait: bool = True) -> None:
-        """terminates VM instance.
+        """Terminates VM instance.
         If wait is set to True, waits until deletion, otherwise, returns when termination
-        was triggered."""
+        was triggered.
+        """
         self._provisioner.terminate_instance(self.name, wait=wait)
 
     def reboot(self, wait: bool = True, hard: bool = False) -> None:
         """Reboots the instance.
-        If wait is set to True, waits until machine is up, otherwise, returns when reboot was triggered."""
+        If wait is set to True, waits until machine is up, otherwise, returns when reboot was triggered.
+        """
         self._provisioner.reboot_instance(self.name, wait, hard)
 
     def add_tags(self, tags: Dict[str, str]) -> None:
@@ -150,7 +166,8 @@ class VmInstance:
 
 class Provisioner(ABC):
     """Abstract class for instance (virtual machines) provisioner, cloud-provider and sct agnostic.
-    Limits only to machines related to provided test_id."""
+    Limits only to machines related to provided test_id.
+    """
 
     def __init__(self, test_id: str, region: str, availability_zone: str) -> None:
         self._test_id = test_id
@@ -178,14 +195,16 @@ class Provisioner(ABC):
         self, definition: InstanceDefinition, pricing_model: PricingModel = PricingModel.SPOT
     ) -> VmInstance:
         """Create an instance specified by an InstanceDefinition.
-        If instance already exists, returns it."""
+        If instance already exists, returns it.
+        """
         raise NotImplementedError()
 
     def get_or_create_instances(
         self, definitions: List[InstanceDefinition], pricing_model: PricingModel = PricingModel.SPOT
     ) -> List[VmInstance]:
         """Create a set of instances specified by a list of InstanceDefinition.
-        If instances already exist, returns them."""
+        If instances already exist, returns them.
+        """
         raise NotImplementedError()
 
     def terminate_instance(self, name: str, wait: bool = False) -> None:
@@ -212,6 +231,10 @@ class Provisioner(ABC):
         """Runs command on instance."""
         raise NotImplementedError()
 
+    def was_reclaimed(self, name: str) -> bool:
+        """True when the cloud took this spot instance back. Backends that cannot tell answer False."""
+        return False
+
 
 class ProvisionerFactory:
     def __init__(self) -> None:
@@ -234,7 +257,8 @@ class ProvisionerFactory:
 
     def discover_provisioners(self, backend: str, test_id: str, **config) -> List[Provisioner]:
         """Discovers regions where resources for given test_id are created.
-        Returning provisioner class instance for each region."""
+        Returning provisioner class instance for each region.
+        """
         provisioner = self._classes.get(backend)
         if not provisioner:
             raise ProvisionerError("Provisioner class was not registered for the '%s' backend" % backend)

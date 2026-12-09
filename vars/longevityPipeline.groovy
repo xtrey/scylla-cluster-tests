@@ -1,8 +1,9 @@
 #!groovy
 
 def completed_stages = [:]
-// keep these in the script binding (no `def`) so post{} can always read fallback timeout values
-(testDuration, testRunTimeout, runnerTimeout, collectLogsTimeout, resourceCleanupTimeout) = [0,0,0,0,0]
+// keep these in the script binding (no `def`) so call() and post{} can read them; log collection
+// and cleanup default to 30 minutes so they still run when 'Get test duration' fails
+(testDuration, testRunTimeout, runnerTimeout, collectLogsTimeout, resourceCleanupTimeout) = [0,0,0,30,30]
 
 def call(Map pipelineParams) {
 
@@ -22,10 +23,10 @@ def call(Map pipelineParams) {
     // build #1, the params-loading build these pipelines abort anyway. Safe to read here, unlike
     // params.minicloud: getJenkinsLabels only ever merges a `minicloud` key into the global
     // binding, never this one.
-    // Gated on minicloudEnabled: without minicloud there is nothing to run on a KVM agent, and
-    // an ungated `local_agent` on a normal build would skip the runner stages while the label
-    // stayed the ordinary cloud builder - the test would then run on the builder itself.
-    def localAgent = minicloudEnabled && (params.local_agent != null
+    // minicloud and baremetal provision nothing on a runner; any other backend still needs its
+    // sct-runner.
+    def baremetal = (params.backend ?: pipelineParams.get('backend', 'aws')) == 'baremetal'
+    def localAgent = (minicloudEnabled || baremetal) && (params.local_agent != null
                                           ? params.local_agent.toString().toBoolean()
                                           : pipelineParams.get('local_agent', false))
 
@@ -92,7 +93,7 @@ def call(Map pipelineParams) {
 	    separator(name: 'SCYLLA_DB', sectionHeader: 'ScyllaDB Configuration Selection (Choose only one from below 7 options)')
 	    string(defaultValue: '', description: 'AMI ID for ScyllaDB ', name: 'scylla_ami_id')
 	    string(defaultValue: '', description: 'GCE image for ScyllaDB ', name: 'gce_image_db')
-	    string(defaultValue: '', description: 'Azure image for ScyllaDB ', name: 'azure_image_db')
+	    string(defaultValue: "${pipelineParams.get('azure_image_db', '')}", description: 'Azure image for ScyllaDB ', name: 'azure_image_db')
 	    string(defaultValue: '', description: 'Oracle image for ScyllaDB ', name: 'oci_image_db')
 	    string(defaultValue: '', description: 'cloud path for RPMs, s3:// or gs:// ', name: 'update_db_packages')
             string(defaultValue: "${pipelineParams.get('scylla_version', '')}",
@@ -123,10 +124,12 @@ def call(Map pipelineParams) {
             // KVM-capable instance_type_runner - is test-case configuration, not a job knob.
             separator(name: 'MINICLOUD_CONFIG', sectionHeader: 'Minicloud Configuration')
             booleanParam(defaultValue: "${pipelineParams.get('local_agent', false)}",
-                   description: 'Run minicloud on a KVM-capable Jenkins agent instead of ' +
-                                'provisioning an sct-runner. Needs an agent serving the ' +
-                                'minicloud label (or set jenkins_label). ' +
-                                'Ignored unless the jenkinsfile sets `minicloud: true`',
+                   description: 'Run the test on the Jenkins agent itself instead of ' +
+                                'provisioning an sct-runner: minicloud on a KVM-capable agent ' +
+                                '(the minicloud label, or set jenkins_label), or a baremetal run ' +
+                                'next to its hosts (set jenkins_label for a lab agent). ' +
+                                'Ignored unless the jenkinsfile sets `minicloud: true` ' +
+                                'or the backend is baremetal',
                    name: 'local_agent')
             string(defaultValue: "${pipelineParams.get('minicloud_docker', '')}",
                    description: 'Minicloud Docker image reference, e.g. ghcr.io/scylladb/minicloud:<tag>. ' +
@@ -134,11 +137,12 @@ def call(Map pipelineParams) {
                                 'Ignored unless the jenkinsfile sets `minicloud: true`',
                    name: 'minicloud_docker')
             string(defaultValue: "${pipelineParams.get('minicloud_lightweight_memory', '')}",
-                   description: 'RAM per emulated guest, e.g. 6GiB. Empty keeps the test-case/defaults value. ' +
-                                'Multiplies across every guest in the test, so the agent or sct-runner has to fit the product',
+                   description: 'RAM per emulated db guest, e.g. 6GiB (loaders and monitors have their own sizes). ' +
+                                'Empty keeps the test-case/defaults value. Multiplies across every db guest in the test, ' +
+                                'so the agent or sct-runner has to fit the product',
                    name: 'minicloud_lightweight_memory')
             string(defaultValue: "${pipelineParams.get('minicloud_lightweight_vcpus', '')}",
-                   description: 'vCPUs per emulated guest (one Scylla shard each). Empty keeps the test-case/defaults value',
+                   description: 'vCPUs per emulated db guest (one Scylla shard each). Empty keeps the test-case/defaults value',
                    name: 'minicloud_lightweight_vcpus')
             string(defaultValue: "${pipelineParams.get('minicloud_container_memory', '')}",
                    description: 'Cap the minicloud container itself, e.g. 32GiB. Empty means no docker limit. ' +
@@ -254,13 +258,16 @@ def call(Map pipelineParams) {
             string(defaultValue: "${pipelineParams.get('gce_project', '')}",
                description: 'Gce project to use',
                name: 'gce_project')
-            string(defaultValue: '',
+            string(defaultValue: "${pipelineParams.get('jenkins_label', '')}",
                description: 'Pin this build to a specific Jenkins agent label, e.g. a lab machine. ' +
                             'Empty picks the usual builder for the backend/region',
                name: 'jenkins_label')
             string(defaultValue: '',
                    description: 'Actual user requesting job start, for automated job builds (e.g. through Argus)',
                    name: 'requested_by_user')
+            string(defaultValue: "${pipelineParams.get('builder_keep', '')}",
+                   description: 'Builder keep in hours, for tests longer than the one-week default',
+                   name: 'builder_keep')
             choice(choices: getBillingProjectChoices(),
                    description: 'Billing project for the test run (dynamically fetched from finops repository)',
                    name: 'billing_project')
@@ -343,16 +350,23 @@ def call(Map pipelineParams) {
                         // the rest of the build, so 'Provision Resources' and 'Run SCT Test'
                         // both reach minicloud instead of the real cloud.
                         startMinicloud.exportEnv(params, pipelineParams)
-                        // tag only when not running on a local minicloud agent:
-                        // local agents have no IMDS, so tagBuilder() would fail there.
+                        // A baremetal local agent may still be a cloud builder, so tag it; on a
+                        // lab agent identifyCloud() finds no IMDS and tagBuilder() tags nothing.
                         if (!(minicloudEnabled && localAgent)) {
                             tagBuilder()
+                        }
+                        if (localAgent && !minicloudEnabled) {
+                            // A baremetal lab agent keeps its workspace: sweep old log trees and a
+                            // stale ./sct_runner_ip (minicloud runs do it in 'Minicloud Agent Preflight')
+                            dir('scylla-cluster-tests') {
+                                workspaceReclaim()
+                            }
                         }
                     }
                     dir('scylla-cluster-tests') {
                         timeout(time: 5, unit: 'MINUTES') {
                             checkout scm
-                            checkoutQaInternal(params)
+                            checkoutQaInternal(params + pipelineParams.subMap(['qa_internal_repo', 'qa_internal_branch']))
                         }
                     }
                     dockerLogin(params)
@@ -361,9 +375,9 @@ def call(Map pipelineParams) {
             // Only on a local agent: a persistent workspace needs sweeping, and the agent has to be
             // proven KVM-capable, before anything expensive or externally visible happens - so this
             // sits ahead of 'Create Argus Test Run' and the hydra pull it triggers, not after them.
-            // Reclaim is also the only thing that removes a stale ./sct_runner_ip once 'Create SCT
-            // Runner' is skipped; without it every later stage would take the --execute-on-runner
-            // branch and SSH to an IP from some earlier build.
+            // Reclaim also removes a stale ./sct_runner_ip once 'Create SCT Runner' is skipped (on
+            // baremetal, workspaceReclaim() in 'Checkout' does); without it every later stage would
+            // take the --execute-on-runner branch and SSH to an IP from some earlier build.
             stage('Minicloud Agent Preflight') {
                 when { expression { minicloudEnabled && localAgent } }
                 steps {
@@ -442,12 +456,12 @@ def call(Map pipelineParams) {
                 post{
                     failure {
                         script{
-                            sh "exit 1"
+                            error("BYO Scylladb failed")
                         }
                     }
                     unstable {
                         script{
-                            sh "exit 1"
+                            error("BYO Scylladb failed")
                         }
                     }
                 }
@@ -459,7 +473,7 @@ def call(Map pipelineParams) {
                     script {
                         wrap([$class: 'BuildUser']) {
                             dir('scylla-cluster-tests') {
-                                timeout(time: params.reuse_cluster ? 10 : 5, unit: 'MINUTES') {
+                                timeout(time: 10, unit: 'MINUTES') {
                                     createSctRunner(params, runnerTimeout , builder.region)
                                 }
                             }
@@ -480,7 +494,7 @@ def call(Map pipelineParams) {
                         wrap([$class: 'BuildUser']) {
                             dir('scylla-cluster-tests') {
                                 timeout(time: 15, unit: 'MINUTES') {
-                                    startMinicloud(params)
+                                    startMinicloud(params, localAgent)
                                     completed_stages['start_minicloud'] = true
                                 }
                             }
@@ -608,22 +622,18 @@ def call(Map pipelineParams) {
                     def clean_resources = completed_stages['clean_resources']
                     def send_email = completed_stages['send_email']
                     def clean_sct_runner = completed_stages['clean_sct_runner']
-                    sh """
-                        echo "'provision_resources' stage is completed: $provision_resources"
-                        echo "'run_tests' stage is completed: $run_tests"
-                        echo "'collect_logs' stage is completed: $collect_logs"
-                        echo "'clean_resources' stage is completed: $clean_resources"
-                        echo "'send_email' stage is completed: $send_email"
-                        echo "'clean_sct_runner' stage is completed: $clean_sct_runner"
-                    """
+                    echo "'provision_resources' stage is completed: $provision_resources"
+                    echo "'run_tests' stage is completed: $run_tests"
+                    echo "'collect_logs' stage is completed: $collect_logs"
+                    echo "'clean_resources' stage is completed: $clean_resources"
+                    echo "'send_email' stage is completed: $send_email"
+                    echo "'clean_sct_runner' stage is completed: $clean_sct_runner"
                     if (!completed_stages['collect_logs']) {
                         catchError {
                             script {
                                 wrap([$class: 'BuildUser']) {
                                     dir('scylla-cluster-tests') {
-                                        // ?: - collectLogsTimeout is still 0 if 'Get test duration'
-                                        // never ran, and timeout(time: 0) aborts immediately.
-                                        timeout(time: collectLogsTimeout ?: 30, unit: 'MINUTES') {
+                                        timeout(time: collectLogsTimeout, unit: 'MINUTES') {
                                             runCollectLogs(params, builder.region)
                                         }
                                     }
@@ -636,7 +646,7 @@ def call(Map pipelineParams) {
                             script {
                                 wrap([$class: 'BuildUser']) {
                                     dir('scylla-cluster-tests') {
-                                        timeout(time: resourceCleanupTimeout ?: 30, unit: 'MINUTES') {
+                                        timeout(time: resourceCleanupTimeout, unit: 'MINUTES') {
                                             runCleanupResource(params, builder.region)
                                         }
                                     }

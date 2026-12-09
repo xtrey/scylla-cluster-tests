@@ -11,90 +11,38 @@
 #
 # Copyright (c) 2020 ScyllaDB
 
-"""
-Handling Scylla-cluster-test configuration loading
-"""
+"""Handling Scylla-cluster-test configuration loading"""
 
-import os
-import random
-import re
+import dataclasses
+import getpass
 import json
 import logging
-import getpass
+import os
 import pathlib
+import random
+import re
 import tempfile
-import dataclasses
-from textwrap import dedent
-
-import yaml
-from typing import List, Union, Set, Literal, Callable, get_origin, get_args, ClassVar
 from functools import cached_property
+from textwrap import dedent
+from typing import Callable, ClassVar, List, Literal, Set, Union, get_args, get_origin
 
 import anyconfig
-from argus.client.sct.types import Package
-from packaging import version
-from pydantic import Field, ConfigDict, fields as pydantic_fields
-from typing_extensions import Annotated
+import yaml
+from pydantic import ConfigDict, Field
+from pydantic import fields as pydantic_fields
 from pydantic.functional_validators import BeforeValidator
-from sdcm import sct_abs_path
+from typing_extensions import Annotated
+
 import sdcm.provision.azure.utils as azure_utils
-from sdcm.cloud_api_client import ScyllaCloudAPIClient, CloudProviderType
+from argus.client.sct.types import Package
+from sdcm import sct_abs_path
 from sdcm.keystore import KeyStore
-from sdcm.utils.cloud_api_utils import (
-    get_cloud_rest_credentials_from_file,
-    expand_availability_zones,
-    parse_availability_zones,
-)
-from sdcm.provision.aws.capacity_reservation import SCTCapacityReservation
 from sdcm.provision.aws.capacity_errors import RegionAMINotFoundError
+from sdcm.provision.aws.capacity_reservation import SCTCapacityReservation
 from sdcm.provision.aws.dedicated_host import SCTDedicatedHosts
 from sdcm.provision.common.oracle import ORACLE_IMAGE_PARAMS, ORACLE_USER_PREFIX_SUFFIX
 from sdcm.provision.network_configuration import azure_network_interfaces, ssh_connection_ip_type
-from sdcm.utils.aws_utils import get_arch_from_instance_type, aws_check_instance_type_supported
-from sdcm.utils.common import (
-    ami_built_by_scylla,
-    get_ami_tags,
-    get_branched_ami,
-    get_branched_gce_images,
-    get_scylla_ami_versions,
-    get_scylla_gce_images_versions,
-    convert_name_to_ami_if_needed,
-    find_equivalent_ami,
-    get_sct_root_path,
-    get_vector_store_ami_versions,
-)
-from sdcm.utils import oci_utils
-from sdcm.utils.operations_thread import ConfigParams
-from sdcm.utils.version_utils import (
-    ARGUS_VERSION_RE,
-    get_branch_version,
-    get_branch_version_for_multiple_repositories,
-    get_scylla_docker_repo_from_version,
-    resolve_latest_repo_symlink,
-    get_specific_tag_of_docker_image,
-    find_scylla_repo,
-    is_enterprise,
-    ComparableScyllaVersion,
-    latest_unified_package,
-)
-from sdcm.sct_events.base import add_severity_limit_rules, print_critical_events
-from sdcm.utils.gce_utils import (
-    get_gce_image_tags,
-    get_gce_compute_machine_types_client,
-    get_gce_compute_regions_client,
-    gce_check_if_machine_type_supported,
-)
-from sdcm.utils.azure_utils import (
-    azure_check_instance_type_available,
-)
-from sdcm.utils.cloud_api_utils import MIN_SCYLLA_VERSION_FOR_VS
 from sdcm.remote import LOCALRUNNER, shell_script_cmd
-from sdcm.utils.curl import curl_with_retry
-from sdcm.test_config import TestConfig
-from sdcm.utils.version_utils import parse_scylla_version_tag
-from sdcm.utils.cloud_catalog.instance_catalog import InstanceCatalog
-from sdcm.utils.cloud_catalog.instance_matcher import ARCH_ALIASES, NoMatchingInstanceError, select_instance
-from sdcm.utils.nested_env_key import NESTED_ENV_SEPARATORS
 from sdcm.sct_config.defaults import (
     AMI_ID_PARAMS,
     AWS_SUPPORTED_REGIONS,
@@ -106,7 +54,6 @@ from sdcm.sct_config.defaults import (
     XCLOUD_PER_PROVIDER_REQUIRED_PARAMS,
     available_backends,
 )
-from sdcm.sct_config.mixins import CONFIG_GROUPS
 from sdcm.sct_config.helpers import (
     DOCKER_RACK_ARG_MIN_VERSION,
     _load_docker_images_defaults_cached,
@@ -115,11 +62,65 @@ from sdcm.sct_config.helpers import (
     merge_dicts_append_strings,
     simulated_racks_enabled,
 )
+from sdcm.sct_config.mixins import CONFIG_GROUPS
 from sdcm.sct_config.types import (
     IgnoredType,
     InputType,
     _check_file_exists,
     is_ignored_field,
+)
+from sdcm.sct_events.base import add_severity_limit_rules, print_critical_events
+from sdcm.test_config import TestConfig
+from sdcm.utils import oci_utils, spot_retry
+from sdcm.utils.aws_utils import aws_check_instance_type_supported, get_arch_from_instance_type
+from sdcm.utils.azure_utils import (
+    AzureService,
+    azure_check_instance_type_available,
+)
+from sdcm.utils.cloud_catalog.instance_catalog import InstanceCatalog
+from sdcm.utils.cloud_catalog.instance_matcher import ARCH_ALIASES, NoMatchingInstanceError, select_instance
+from sdcm.utils.common import (
+    ami_built_by_scylla,
+    convert_name_to_ami_if_needed,
+    find_equivalent_ami,
+    get_ami_tags,
+    get_branched_ami,
+    get_branched_gce_images,
+    get_sct_root_path,
+    get_scylla_ami_versions,
+    get_scylla_gce_images_versions,
+    get_vector_store_ami_versions,
+)
+from sdcm.utils.curl import curl_with_retry
+from sdcm.utils.gce_utils import (
+    gce_check_if_machine_type_supported,
+    get_gce_compute_machine_types_client,
+    get_gce_compute_regions_client,
+    get_gce_image_tags,
+)
+from sdcm.utils.minicloud.endpoint import AZURE_BACKENDS, MinicloudActivationError, get_minicloud_azure_endpoint
+from sdcm.utils.nested_env_key import NESTED_ENV_SEPARATORS
+from sdcm.utils.operations_thread import ConfigParams
+from sdcm.utils.vector_store_utils import is_vector_store_source_build
+from sdcm.utils.version_utils import (
+    ARGUS_VERSION_RE,
+    ComparableScyllaVersion,
+    find_scylla_repo,
+    get_branch_version,
+    get_branch_version_for_multiple_repositories,
+    get_scylla_docker_repo_from_version,
+    get_specific_tag_of_docker_image,
+    is_enterprise,
+    latest_unified_package,
+    parse_scylla_version_tag,
+    resolve_latest_repo_symlink,
+)
+from sdcm.utils.vm_arch import VmArch
+from sdcm.xcloud.api_client import CloudProviderType, ScyllaCloudAPIClient
+from sdcm.xcloud.cluster_config_utils import (
+    expand_availability_zones,
+    get_cloud_rest_credentials_from_file,
+    parse_availability_zones,
 )
 
 _SIZING_RESOLUTION_CACHE: dict[tuple, tuple[str, str]] = {}
@@ -297,7 +298,10 @@ def _resolve_oracle_images_azure(conf, oracle_scylla_version: str) -> str:
                         f"(e.g. 'master:latest') for ARM instances."
                     )
                 azure_image = azure_utils.get_released_scylla_images(
-                    scylla_version=oracle_scylla_version, region_name=region, arch=azure_arch
+                    scylla_version=oracle_scylla_version,
+                    region_name=region,
+                    arch=azure_arch,
+                    azure_service=AzureService.real_cloud(),
                 )[0]
         except Exception as ex:  # noqa: BLE001
             raise ValueError(
@@ -527,7 +531,7 @@ class SCTConfiguration(*CONFIG_GROUPS):
 
     def update(self, other=None, **new_data):
         """
-        Provide dict-like update() method that triggers Pydantic validation on each field assignment.
+        Provide a dict-like method that triggers Pydantic validation on each field assignment.
 
         Enables updating multiple config fields at once while ensuring validation, unlike direct
         attribute assignment which could bypass checks when done in bulk operations.
@@ -621,6 +625,17 @@ class SCTConfiguration(*CONFIG_GROUPS):
         self._resolve_instance_sizes(env)
         merge_dicts_append_strings(self, env, SCTConfiguration)
 
+        if (
+            self.get("cluster_backend") in AZURE_BACKENDS
+            and self.get("minicloud_endpoint_url")
+            and not os.environ.get("SCT_MINICLOUD_ENDPOINT_URL")
+            and not get_minicloud_azure_endpoint()
+        ):
+            raise MinicloudActivationError(
+                "minicloud for the azure backend is activated by exporting SCT_MINICLOUD_ENDPOINT_URL, "
+                "minicloud_endpoint_url in a yaml alone is not supported"
+            )
+
         # All keystore sources are now merged, so export them before any of the
         # resolution below can construct a KeyStore (xcloud's release tag lookup does).
         self._propagate_keystore_env()
@@ -656,6 +671,10 @@ class SCTConfiguration(*CONFIG_GROUPS):
 
         self._apply_resolved_placement()
 
+        # 4.1) reject a contradictory vector-store request before any AMI lookup, so that a
+        # misconfiguration is reported as such instead of surfacing as a cloud API error
+        self._validate_vector_store_source_params()
+
         # snapshot the original AMI params before resolution, so AWS region fallback can
         # re-resolve them for a relocated region
         self._validate_loader_arch_supports_stress_tools()
@@ -675,7 +694,6 @@ class SCTConfiguration(*CONFIG_GROUPS):
         dist_version = scylla_linux_distro.split("-")[-1]
 
         # 6.0) handle relocatable:<version> scylla_version format
-        relocatable_arch = None  # Track arch resolved from relocatable: format for use in section 6.0.1
         if scylla_version := self.get("scylla_version"):
             if scylla_version.startswith("relocatable:"):
                 self.log.info("Resolving scylla_version='%s' to unified package URL", scylla_version)
@@ -696,11 +714,9 @@ class SCTConfiguration(*CONFIG_GROUPS):
                         "architecture explicitly, e.g. 'relocatable:master:aarch64'",
                         arch,
                     )
-                relocatable_arch = arch
                 unified_url = latest_unified_package(arch=arch, branch=branch)
                 self.log.info("Resolved unified package URL: %s", unified_url)
                 self["unified_package"] = unified_url
-                # ami_id_db_scylla auto-setting is handled below in section 6.0.1
                 self["scylla_version"] = ""
                 scylla_version = ""
 
@@ -722,7 +738,7 @@ class SCTConfiguration(*CONFIG_GROUPS):
                 self._replace_docker_image_latest_tag()
             elif self.get("unified_package"):
                 # unified_package is already set (either directly or resolved from relocatable:);
-                # skip image/repo lookup — the base OS image will be auto-set in section 6.0.1
+                # skip image/repo lookup — the base OS image comes from the config (checked in section 6.0.1)
                 pass
             elif not self.get("ami_id_db_scylla") and self.get("cluster_backend") == "aws":
                 ami_list = []
@@ -749,17 +765,19 @@ class SCTConfiguration(*CONFIG_GROUPS):
                     ami_list.append(ami)
                 self["ami_id_db_scylla"] = " ".join(ami.image_id for ami in ami_list)
             elif not self.get("gce_image_db") and self.get("cluster_backend") == "gce":
+                # x86 keeps arch=None, so images without an architecture set still match
+                gce_arch = VmArch.ARM if is_arm_instance_type("gce", self.get("gce_instance_type_db") or "") else None
                 try:
                     if parse_scylla_version_tag(scylla_version):
                         # For full version tags, use regular GCE image lookup (will match exact tag)
-                        gce_image = get_scylla_gce_images_versions(version=scylla_version)[0]
+                        gce_image = get_scylla_gce_images_versions(version=scylla_version, arch=gce_arch)[0]
                     elif ":" in scylla_version:
                         # For branch versions like "master:latest"
-                        gce_image = get_branched_gce_images(scylla_version=scylla_version)[0]
+                        gce_image = get_branched_gce_images(scylla_version=scylla_version, arch=gce_arch)[0]
                     else:
                         # For simple versions like "5.2.1"
                         # gce_image.name format examples: scylla-4-3-6 or scylla-enterprise-2021-1-2
-                        gce_image = get_scylla_gce_images_versions(version=scylla_version)[0]
+                        gce_image = get_scylla_gce_images_versions(version=scylla_version, arch=gce_arch)[0]
                 except (IndexError, AssertionError) as ex:
                     raise ValueError(f"GCE image for scylla_version='{scylla_version}' was not found") from ex
 
@@ -788,8 +806,13 @@ class SCTConfiguration(*CONFIG_GROUPS):
                                     f"(e.g. 'master:latest') for ARM instances."
                                 )
                             azure_image = azure_utils.get_released_scylla_images(
-                                scylla_version=scylla_version, region_name=region, arch=azure_arch
+                                scylla_version=scylla_version,
+                                region_name=region,
+                                arch=azure_arch,
+                                azure_service=AzureService.real_cloud(),
                             )[0]
+                    except MinicloudActivationError:
+                        raise
                     except Exception as ex:  # noqa: BLE001
                         raise ValueError(
                             f"Azure Image for scylla_version='{scylla_version}' not found in {region}"
@@ -832,8 +855,19 @@ class SCTConfiguration(*CONFIG_GROUPS):
                     )
                     scylla_oci_images.append(oci_image)
                 self["oci_image_db"] = " ".join(image[2] for image in scylla_oci_images)
-            elif self.get("cluster_backend") == "xcloud" and ":" in scylla_version:
-                self._resolve_xcloud_version_tag(self.get("scylla_version"))
+            elif self.get("cluster_backend") == "xcloud":
+                if ":" in scylla_version:
+                    self._resolve_xcloud_version_tag(self.get("scylla_version"))
+            elif self._restored_from_placement("ami_id_db_scylla") and self.get("use_preinstalled_scylla"):
+                # region fallback in the provisioning step already resolved scylla_version to AMIs
+                # and handed them over via resolved placement; nothing is left to look up.
+                # A handoff-restored base-OS AMI (use_preinstalled_scylla: false) still needs the
+                # repo below, as scylla_repo isn't part of the handoff.
+                self.log.info(
+                    "scylla_version='%s' already resolved to ami_id_db_scylla=%s by the provisioning step",
+                    scylla_version,
+                    self.get("ami_id_db_scylla"),
+                )
             elif not self.get("scylla_repo"):
                 self["scylla_repo"] = find_scylla_repo(scylla_version, dist_type, dist_version)
             else:
@@ -875,57 +909,49 @@ class SCTConfiguration(*CONFIG_GROUPS):
                     self.target_db_image_ids = [ami.image_id for ami in target_ami_list]
 
         # 6.0.1) when unified_package is used (either directly or resolved from relocatable:),
-        #        override use_preinstalled_scylla and ami_db_scylla_user for AWS
+        #        override use_preinstalled_scylla; on AWS the config must bring a plain distro AMI and its user.
+        #        Only the Scylla AMI default user is caught here: a user that doesn't match the AMI's distro
+        #        (e.g. 'ubuntu' on Amazon Linux) still fails later, on the SSH wait.
         if self.get("unified_package"):
             self.log.info("unified_package is set, forcing use_preinstalled_scylla=False")
             self["use_preinstalled_scylla"] = False
-            if self.get("cluster_backend") == "aws":
-                self.log.info("unified_package is set on AWS backend, forcing ami_db_scylla_user='ubuntu'")
-                self["ami_db_scylla_user"] = "ubuntu"
-                if not self.get("ami_id_db_scylla"):
-                    # Use arch from relocatable: format if available, otherwise detect from instance type
-                    arch = relocatable_arch or self._get_normalized_arch(
-                        self.get("instance_type_db"), region_name=region_names[0]
-                    )
-                    ubuntu_ssm_map = {
-                        "x86_64": "resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id",
-                        "aarch64": "resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id",
-                    }
-                    ami_ssm = ubuntu_ssm_map.get(arch, ubuntu_ssm_map["x86_64"])
-                    self.log.info(
-                        "unified_package: auto-setting ami_id_db_scylla to Ubuntu 24.04 base AMI for arch=%s: %s",
-                        arch,
-                        ami_ssm,
-                    )
-                    self["ami_id_db_scylla"] = convert_name_to_ami_if_needed(ami_ssm, tuple(region_names))
+            if self.get("cluster_backend") == "aws" and (
+                not self.get("ami_id_db_scylla") or self.get("ami_db_scylla_user") == "scyllaadm"
+            ):
+                raise ValueError(
+                    "unified_package on AWS needs a plain distro AMI and its SSH user: set ami_id_db_scylla and "
+                    "ami_db_scylla_user to the default user of that AMI's distro (not the Scylla AMI default "
+                    "'scyllaadm'), e.g. an Ubuntu 24.04 AMI with ami_db_scylla_user='ubuntu'"
+                )
 
         # 6.1) handle oracle_scylla_version if exists
         if (oracle_scylla_version := self.get("oracle_scylla_version")) and self.get("db_type") == "mixed_scylla":
             if resolver := _ORACLE_IMAGE_RESOLVERS.get(self.get("cluster_backend")):
                 oracle_image_param = ORACLE_IMAGE_PARAMS[self.get("cluster_backend")]
-                if self.get(oracle_image_param):
+                if self._restored_from_placement(oracle_image_param):
+                    pass  # already resolved by the provisioning step, see scylla_version above
+                elif self.get(oracle_image_param):
                     raise ValueError(f"'oracle_scylla_version' and '{oracle_image_param}' can't used together")
-                self[oracle_image_param] = resolver(self, oracle_scylla_version)
+                else:
+                    self[oracle_image_param] = resolver(self, oracle_scylla_version)
 
         # 6.2) handle vector_store_version if exists
-        if vs_version := self.get("vector_store_version"):
+        if (vs_version := self.get("vector_store_version")) and not self._restored_from_placement(
+            "ami_id_vector_store"
+        ):
             if self.get("ami_id_vector_store"):
                 raise ValueError("'vector_store_version' can't be used together with 'ami_id_vector_store'")
             if self.get("cluster_backend") == "aws":
-                ami_list = []
-                for region in region_names:
-                    aws_arch = get_arch_from_instance_type(self.get("instance_type_vector_store"), region_name=region)
-                    try:
-                        ami = get_vector_store_ami_versions(version=vs_version, region_name=region, arch=aws_arch)[0]
-                    except Exception as ex:  # noqa: BLE001
-                        raise ValueError(
-                            f"AMIs for vs_version='{vs_version}' not found in {region} arch={aws_arch}"
-                        ) from ex
-                    self.log.debug(
-                        "Found AMI %s(%s) for vs_version='%s' in %s", ami.name, ami.image_id, vs_version, region
-                    )
-                    ami_list.append(ami)
-                self["ami_id_vector_store"] = " ".join(ami.image_id for ami in ami_list)
+                self["ami_id_vector_store"] = self._resolve_vector_store_amis(region_names, version=vs_version)
+
+        # 6.2.1) no AMI from a version or the config: the newest VS AMI. A source build uses it as its
+        # base and replaces the binary. Gated on aws, as backend-less utility configs provision nothing.
+        if (
+            self.get("cluster_backend") == "aws"
+            and int(self.get("n_vector_store_nodes") or 0) > 0
+            and not self.get("ami_id_vector_store")
+        ):
+            self["ami_id_vector_store"] = self._resolve_vector_store_amis(region_names, version=None)
 
         # 6.3) if a region-fallback relocated the cluster, re-resolve region-bound AWS AMIs for the new region
         if self._resolved_placement_source_region:
@@ -974,6 +1000,7 @@ class SCTConfiguration(*CONFIG_GROUPS):
 
         # 10.5) derive instance_provision from test duration when it was not chosen explicitly
         self._apply_duration_based_provision_policy()
+        self._rerank_sizing_for_final_provision()
 
         # 11) validate that supported instance_provision selected
         if self.get("instance_provision") not in ["spot", "on_demand", "spot_fleet"]:
@@ -1306,6 +1333,7 @@ class SCTConfiguration(*CONFIG_GROUPS):
         The behavior can be disabled with `SCT_IGNORE_RESOLVED_PLACEMENT`.
         """
         self._resolved_placement_source_region = None
+        self._resolved_placement_amis: dict[str, str] = {}
         if os.environ.get("SCT_IGNORE_RESOLVED_PLACEMENT"):
             return
 
@@ -1335,6 +1363,7 @@ class SCTConfiguration(*CONFIG_GROUPS):
                 if amis:
                     for key, value in amis.items():
                         self[key] = value
+                    self._resolved_placement_amis = dict(amis)
                 elif original_region_list and region_name != original_region_list:
                     self._resolved_placement_source_region = original_first_region
         if availability_zone:
@@ -1348,6 +1377,64 @@ class SCTConfiguration(*CONFIG_GROUPS):
             availability_zone,
             bool(amis),
         )
+
+    def _restored_from_placement(self, key: str) -> bool:
+        """True when `key` was restored by `_apply_resolved_placement` from a previous provisioning step."""
+        return key in self._resolved_placement_amis
+
+    def _validate_vector_store_source_params(self) -> None:
+        """Reject contradictory vector-store source-build requests.
+
+        A source build is requested by setting either 'vector_store_source_repo' or
+        'vector_store_source_ref' -- see is_vector_store_source_build(). Pure param checks, no
+        cloud lookups, so they can run before AMI resolution.
+        """
+        if not is_vector_store_source_build(self):
+            return
+
+        # NOTE: provisioning checks. Utility subcommands ('upload', 'send-email', ...) read the test
+        #       case without a backend and provision nothing, see vars/collectBuilderLogs.groovy.
+        backend = self.get("cluster_backend")
+        if not backend:
+            return
+
+        # Backend first: on the other backends 'vector_store_version' means an image tag, so
+        # complaining about it before saying source builds are unsupported here would send the
+        # reader after the wrong param.
+        if backend != "aws":
+            raise ValueError(
+                f"'vector_store_source_repo'/'vector_store_source_ref' is only supported on the aws backend, "
+                f"not '{backend}'. To test your own build here, build the image yourself and set "
+                f"'vector_store_docker_image' and 'vector_store_version' to point at it."
+            )
+        if self.get("vector_store_version"):
+            raise ValueError(
+                "'vector_store_source_repo'/'vector_store_source_ref' can't be used together with "
+                "'vector_store_version': the former builds vector-store from source, the latter selects "
+                "a prebuilt release. Pick one."
+            )
+        # git would read a value starting with '-' as an option, such as '--upload-pack=<cmd>'.
+        for param in ("vector_store_source_repo", "vector_store_source_ref"):
+            if str(self.get(param) or "").startswith("-"):
+                raise ValueError(f"'{param}' can't start with '-': {self.get(param)!r}")
+
+    def _resolve_vector_store_amis(self, region_names: List[str], version: str | None) -> str:
+        """Resolve one Vector Store AMI id per region, space-joined.
+
+        `version` selects a specific vector-store release; `None` takes the newest VS AMI for the
+        region's architecture.
+        """
+        ami_list = []
+        for region in region_names:
+            aws_arch = get_arch_from_instance_type(self.get("instance_type_vector_store"), region_name=region)
+            try:
+                ami = get_vector_store_ami_versions(version=version, region_name=region, arch=aws_arch)[0]
+            except Exception as ex:  # noqa: BLE001
+                wanted = f"vs_version='{version}'" if version else "the latest vector-store AMI"
+                raise ValueError(f"AMIs for {wanted} not found in {region} arch={aws_arch}") from ex
+            self.log.debug("Found AMI %s(%s) for %s in %s", ami.name, ami.image_id, version or "latest", region)
+            ami_list.append(ami)
+        return " ".join(ami.image_id for ami in ami_list)
 
     def resolve_amis(self, region_names: List[str], source_region: str | None = None) -> None:
         """Re-resolve region-bound AWS AMI IDs for the given regions `region_names`."""
@@ -1591,6 +1678,31 @@ class SCTConfiguration(*CONFIG_GROUPS):
 
         return environment_vars
 
+    @staticmethod
+    def _spot_sizing_region(cloud: str, provision: str | None, region: str | None) -> str | None:
+        """Region whose spot interruption data ranks the sizing (SCT-707): `region` for AWS spot, else None."""
+        return region if provision in ("spot", "spot_fleet") and cloud == "aws" else None
+
+    def _rerank_sizing_for_final_provision(self) -> None:
+        """Re-rank the sized instance types once the duration policy has settled `instance_provision`.
+
+        Sizing runs before that policy, so an `auto` run that turns spot was not ranked by interruption, and an
+        unset one that turns on_demand was. The ranking keeps the size and arch, so only the type name changes.
+        It keeps the region of the first sizing: `_apply_resolved_placement` may have moved `region_name` since,
+        and ranking for the new region would give the run-test stage another type than provisioning launched.
+        """
+        catalog = None
+        for param_name, role, cloud, value, sizing_region, sized_for in getattr(self, "_sized_constraints", []):
+            spot_region = self._spot_sizing_region(cloud, self.get("instance_provision"), sizing_region)
+            if spot_region == sized_for:
+                continue
+            catalog = catalog or InstanceCatalog.from_directory(pathlib.Path(sct_abs_path("data/instance_catalog")))
+            resolved = select_instance(catalog, role, cloud, value, spot_region=spot_region).instance_type
+            self.log.info(
+                "Re-ranked %s for instance_provision=%s: %s", param_name, self.get("instance_provision"), resolved
+            )
+            self[param_name] = resolved
+
     def _resolve_instance_sizes(self, env: dict | None = None) -> None:  # noqa: PLR0914
         """Resolve constraint dicts for instance-type params to literal type strings.
 
@@ -1621,6 +1733,11 @@ class SCTConfiguration(*CONFIG_GROUPS):
         }
 
         db_type = (env.get("db_type") if env else None) or self.get("db_type") or ""
+        provision = (env.get("instance_provision") if env else None) or self.get("instance_provision")
+        sizing_region = self.region_names[0] if self.region_names else None
+        spot_region = self._spot_sizing_region(cloud, provision, sizing_region)
+        # `auto` or an unset value is only settled by the duration policy: _rerank_sizing_for_final_provision
+        self._sized_constraints = []
         role_params = SIZING_ROLE_PARAMS.get(cloud, {})
         for role, param_name in role_params.items():
             if role == "db_oracle" and not oracle_cluster_in_use(db_type):
@@ -1643,14 +1760,14 @@ class SCTConfiguration(*CONFIG_GROUPS):
                 is_fallback = True
                 self.log.info("Using agnostic fallback %s for %s", fallback_param, param_name)
             if isinstance(value, dict):
-                cache_key = (role, cloud, tuple(sorted(value.items())))
+                cache_key = (role, cloud, tuple(sorted(value.items())), spot_region)
                 cached = _SIZING_RESOLUTION_CACHE.get(cache_key)
                 resolved, resolved_arch = cached if cached else (None, None)
                 if resolved is None:
                     try:
                         catalog_dir = pathlib.Path(sct_abs_path("data/instance_catalog"))
                         catalog = InstanceCatalog.from_directory(catalog_dir)
-                        result = select_instance(catalog, role, cloud, value)
+                        result = select_instance(catalog, role, cloud, value, spot_region=spot_region)
                         resolved = result.instance_type
                         resolved_arch = result.arch
                         _SIZING_RESOLUTION_CACHE[cache_key] = (resolved, resolved_arch)
@@ -1674,6 +1791,7 @@ class SCTConfiguration(*CONFIG_GROUPS):
                             continue
                         raise ValueError(f"Invalid constraint for {param_name}: {exc}") from exc
                 self.log.info("Resolved %s: %s → %s", param_name, value, resolved)
+                self._sized_constraints.append((param_name, role, cloud, value, sizing_region, spot_region))
                 if resolved_arch:
                     if not hasattr(self, "_sizing_resolved_arch"):
                         self._sizing_resolved_arch = {}
@@ -1684,9 +1802,7 @@ class SCTConfiguration(*CONFIG_GROUPS):
                     setattr(self, param_name, resolved)
 
     def get(self, key: str | None):
-        """
-        get the value of test configuration parameter by the name
-        """
+        """Get the value of test configuration parameter by the name"""
         if key is None:
             return None
 
@@ -1702,7 +1818,7 @@ class SCTConfiguration(*CONFIG_GROUPS):
 
     def _dotted_get(self, key: str):
         """
-        if key for retrieval is dot notation, ex. 'stress_image.ycsb'
+        If key for retrieval is dot notation, ex. 'stress_image.ycsb'
         we assume `stress_image` would be a dict
         """
         keys = key.split(".")
@@ -1832,6 +1948,9 @@ class SCTConfiguration(*CONFIG_GROUPS):
             self._validate_cloud_backend_parameters()
         self._verify_data_volume_configuration(backend)
         self._verify_cs_safepoint_logging(backend)
+        if backend == "baremetal" and self.get("use_mgmt"):
+            # Manager brings a running Scylla, its ports and timers onto the monitor host other jobs share
+            raise ValueError("use_mgmt isn't supported on the baremetal backend, set use_mgmt: false")
 
         if self.get("n_db_nodes"):
             self._validate_seeds_number()
@@ -1864,6 +1983,8 @@ class SCTConfiguration(*CONFIG_GROUPS):
 
         if (nvme_test_type := self.get("nvme_self_test_type")) not in (1, 2):
             raise ValueError(f"nvme_self_test_type must be 1 (short) or 2 (extended), got {nvme_test_type!r}")
+
+        spot_retry.validate_policy(self.get("spot_termination_retry") or [])
 
     def _get_normalized_arch(self, instance_type: str, region_name: str, default: str = "x86_64") -> str:
         """Detect architecture from AWS instance type and normalize to Scylla package naming.
@@ -2507,9 +2628,7 @@ class SCTConfiguration(*CONFIG_GROUPS):
         assert backend == "aws", "Only AWS supports zero nodes configuration"
 
     def verify_configuration_urls_validity(self):  # noqa: PLR0914
-        """
-        Check if ami_id and repo urls are valid
-        """
+        """Check if ami_id and repo urls are valid"""
         backend = self.get("cluster_backend")
         if backend in ("k8s-eks", "k8s-gke"):
             return
@@ -2613,7 +2732,7 @@ class SCTConfiguration(*CONFIG_GROUPS):
 
     def get_version_based_on_conf(self):
         """
-        figure out which version and if it's enterprise version
+        Figure out which version and if it's enterprise version
         base on configuration only, before nodes are up and running
         so test configuration can set up things which need to happen
         before nodes are up
@@ -3228,6 +3347,17 @@ class SCTConfiguration(*CONFIG_GROUPS):
                 f"instance type '{instance_type}'. Available zones: {available}."
             )
 
+    @staticmethod
+    def _is_upcoming_xcloud_rc(version: str, supported_versions: list[str]) -> bool:
+        """An RC of a release newer than the latest one Scylla Cloud lists, e.g. 2026.4.0-rc1 after 2026.3.6."""
+        try:
+            candidate = ComparableScyllaVersion(version)
+        except ValueError:
+            return False
+        if not candidate.v_pre_release.startswith("rc") or not supported_versions:
+            return False
+        return candidate > max(supported_versions, key=ComparableScyllaVersion)
+
     def _validate_cloud_backend_parameters(self):
         cloud_api_client = ScyllaCloudAPIClient(
             api_url=self.cloud_env_credentials["base_url"],
@@ -3240,12 +3370,16 @@ class SCTConfiguration(*CONFIG_GROUPS):
         if cloud_provider not in ["aws", "gce"]:
             raise ValueError(f"Unsupported Scylla Cloud provider: {cloud_provider}. Must be 'aws' or 'gce'")
 
-        # validate if selected Scylla version is supported
+        # validate if selected Scylla version is supported, or is an RC of an upcoming release
         supported_versions = [v["version"] for v in cloud_api_client.get_scylla_versions()["scyllaVersions"]]
-        if (selected_version := self.get("scylla_version")) not in supported_versions:
+        selected_version = self.get("scylla_version")
+        if selected_version not in supported_versions and not self._is_upcoming_xcloud_rc(
+            selected_version, supported_versions
+        ):
             raise ValueError(
                 f"Selected Scylla version '{selected_version}' is not supported by cloud backend.\n"
-                f"Currently supported versions: {', '.join(supported_versions)}"
+                f"Currently supported versions: {', '.join(supported_versions)}, "
+                f"and release candidates newer than the latest of them"
             )
 
         # validate if selected region is supported by the cloud provider
@@ -3289,15 +3423,7 @@ class SCTConfiguration(*CONFIG_GROUPS):
         self._validate_xcloud_availability_zones(cloud_api_client, provider_id, region_id)
 
         # validate Vector Search parameters for cloud backend
-        # TODO: update after Vector Search moves out of Beta for Scylla Cloud and limitations are changed/no longer apply
         if int(self.get("n_vector_store_nodes")) > 0:
-            scylla_version = self.get("scylla_version").split("~")[0]
-            if version.parse(scylla_version) < version.parse(MIN_SCYLLA_VERSION_FOR_VS):
-                raise ValueError(
-                    f"Vector Search requires ScyllaDB {MIN_SCYLLA_VERSION_FOR_VS}+, "
-                    f"but selected version is {scylla_version}"
-                )
-
             vs_instance_type = self.get("instance_type_vector_store")
             supported_vs_types = cloud_api_client.get_vector_search_instance_types(
                 cloud_provider_id=provider_id, region_id=region_id

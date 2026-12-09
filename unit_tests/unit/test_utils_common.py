@@ -11,19 +11,19 @@
 #
 # Copyright (c) 2020 ScyllaDB
 
-import os
-import time
 import logging
+import os
 import shutil
+import time
 import unittest.mock
 from pathlib import Path
 
 import pytest
 
+from sdcm.utils.adaptive_timeouts import Operations
 from sdcm.utils.common import convert_metric_to_ms, download_dir_from_cloud, get_testrun_dir, redact_cli_secrets
 from sdcm.utils.sstable import load_inventory
 from sdcm.utils.sstable.load_utils import SstableLoadUtils
-
 from unit_tests.lib.fake_cluster import DummyDbCluster, DummyNode, FakeSstableRemoter
 
 logging.basicConfig(level=logging.DEBUG)
@@ -180,6 +180,23 @@ class TestSstableLoadUtils:
         )
 
     @staticmethod
+    def test_run_refresh_has_timeout_and_no_retry():
+        """A load-and-stream refresh on tablets can wait forever for the topology to quiesce, so the nodetool
+        call must use the adaptive timeout, and must not be retried, since the first refresh still runs in Scylla.
+        """
+        node = unittest.mock.MagicMock()
+        test_data = load_inventory.BIG_SSTABLE_MULTI_COLUMNS_DATA[0]
+
+        with unittest.mock.patch("sdcm.utils.sstable.load_utils.adaptive_timeout") as adaptive_timeout_mock:
+            adaptive_timeout_mock.return_value.__enter__.return_value = 7200
+            SstableLoadUtils.run_refresh(node, test_data=test_data, timeout=120)
+
+        adaptive_timeout_mock.assert_called_once_with(Operations.REFRESH, node, timeout=120)
+        node.run_nodetool.assert_called_once_with(
+            sub_cmd="refresh", args="-- keyspace_refresh standard1", timeout=7200, retry=0
+        )
+
+    @staticmethod
     def test_distribute_test_files_to_cluster_nodes():
         test_cases = [
             {"nodes": ["node1", "node2", "node3"], "expected_result": 5},
@@ -205,7 +222,6 @@ class TestSstableLoadUtils:
 
 def test_get_testrun_dir_returns_newest_when_multiple_found(tmp_path):
     """Test that get_testrun_dir returns the newest directory when multiple directories contain the same test_id."""
-
     # Create a test_id
     test_id = "12345678-1234-1234-1234-123456789abc"
 
@@ -234,7 +250,6 @@ def test_get_testrun_dir_returns_newest_when_multiple_found(tmp_path):
 
 def test_get_testrun_dir_returns_none_when_not_found(tmp_path):
     """Test that get_testrun_dir returns None when test_id is not found."""
-
     # Create a directory without any test_id file
     empty_dir = tmp_path / "empty"
     empty_dir.mkdir()
@@ -247,7 +262,6 @@ def test_get_testrun_dir_returns_none_when_not_found(tmp_path):
 
 def test_get_testrun_dir_returns_single_match(tmp_path):
     """Test that get_testrun_dir returns the directory when only one match is found."""
-
     test_id = "single-match-test-id"
 
     # Create a single test run directory

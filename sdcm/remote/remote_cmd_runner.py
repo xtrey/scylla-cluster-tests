@@ -11,16 +11,16 @@
 #
 # Copyright (c) 2020 ScyllaDB
 
-from typing import Optional, List
 import os
 import threading
 import types
+from typing import List, Optional
 
-from fabric import Connection, Config
-from paramiko import SSHException, Transport
-from paramiko.ssh_exception import NoValidConnectionsError, AuthenticationException
+from fabric import Config, Connection
+from invoke.exceptions import Failure, UnexpectedExit
 from invoke.watchers import StreamWatcher
-from invoke.exceptions import UnexpectedExit, Failure
+from paramiko import SSHException, Transport
+from paramiko.ssh_exception import AuthenticationException, NoValidConnectionsError
 
 from .base import RetryableNetworkException, SSHConnectTimeoutError
 from .remote_base import RemoteCmdRunnerBase
@@ -35,6 +35,7 @@ def open_none_auth(self):
     This method manually creates a Paramiko Transport, starts the SSH client, and authenticates
     using the "none" method for the specified user. It then assigns the resulting transport
     to the connection instance, allowing commands to be executed without standard authentication.
+
     Args:
         self: The Fabric Connection instance being modified.
     """

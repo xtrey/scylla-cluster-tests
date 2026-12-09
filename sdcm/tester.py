@@ -10,190 +10,230 @@
 # See LICENSE for more details.
 #
 # Copyright (c) 2016 ScyllaDB
-import contextlib
-import shutil
 import configparser
+import contextlib
 import importlib
-from collections import defaultdict
-from copy import deepcopy
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
-import random
+import json
 import logging
 import os
+import random
 import re
+import shutil
+import signal
 import sys
+import threading
 import time
 import traceback
 import unittest
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import deepcopy
+from functools import cache, partial, wraps
 from pathlib import Path
-from typing import NamedTuple, Optional, Union, List, Any
+from typing import Any, List, NamedTuple, Optional, Union
 from uuid import uuid4
-from functools import partial, wraps, cache
-import threading
-import signal
-import botocore
-import yaml
-import pytest
-from invoke.exceptions import UnexpectedExit, Failure
 
-from cassandra.concurrent import execute_concurrent_with_args
+import botocore
+import pytest
+import yaml
 from cassandra import ConsistencyLevel
 from cassandra.cluster import Session
+from cassandra.concurrent import execute_concurrent_with_args
+from invoke.exceptions import Failure, UnexpectedExit
 
-from argus.client.sct.client import ArgusSCTClient
 from argus.client.base import ArgusClientError
-from argus.client.sct.types import Package, EventsInfo, LogLink
+from argus.client.sct.client import ArgusSCTClient
+from argus.client.sct.types import LogLink, Package
 from argus.common.enums import TestStatus
-from sdcm import nemesis, cluster_docker, cluster_k8s, cluster_baremetal, wait
-from sdcm.cloud_api_client import ScyllaCloudAPIClient
-from sdcm.provision.azure.kms_provider import AzureKmsProvider
-from sdcm.provision.azure.utils import azure_provisioner_config
-from sdcm.provision.gce.kms_provider import GcpKmsProvider
-from sdcm.provision.gce.zone_resolver import GceAZResolver
+from sdcm import cluster_baremetal, cluster_docker, cluster_k8s, nemesis, wait
+from sdcm.cassandra_harry_thread import CassandraHarryThread
+from sdcm.cdclog_reader_thread import CDCLogReaderThread
 from sdcm.cluster import (
-    BaseCluster,
-    NoMonitorSet,
+    MINUTE_IN_SEC,
     SCYLLA_DIR,
-    TestConfig,
-    UserRemoteCredentials,
+    BaseCluster,
     BaseLoaderSet,
     BaseMonitorSet,
-    BaseScyllaCluster,
     BaseNode,
-    MINUTE_IN_SEC,
+    BaseScyllaCluster,
+    NoMonitorSet,
+    TestConfig,
+    UserRemoteCredentials,
 )
-from sdcm.cluster_azure import ScyllaAzureCluster, LoaderSetAzure, MonitorSetAzure
-from sdcm.cluster_oci import ScyllaOciCluster, LoaderSetOci, MonitorSetOci
-from sdcm.cluster_gce import ScyllaGCECluster
-from sdcm.cluster_gce import LoaderSetGCE
-from sdcm.cluster_gce import MonitorSetGCE
-from sdcm.cluster_aws import CassandraAWSCluster
+from sdcm.cluster_aws import CassandraAWSCluster, LoaderSetAWS, MonitorSetAWS, ScyllaAWSCluster, VectorStoreSetAWS
+from sdcm.cluster_azure import LoaderSetAzure, MonitorSetAzure, ScyllaAzureCluster
 from sdcm.cluster_cassandra import BaseCassandraCluster
-from sdcm.cluster_aws import ScyllaAWSCluster
-from sdcm.cluster_aws import LoaderSetAWS
-from sdcm.cluster_aws import MonitorSetAWS
-from sdcm.cluster_aws import VectorStoreSetAWS
-from sdcm.cluster_k8s import mini_k8s, gke, eks
-from sdcm.cluster_k8s.eks import MonitorSetEKS
 from sdcm.cluster_cloud import ScyllaCloudCluster
+from sdcm.cluster_gce import LoaderSetGCE, MonitorSetGCE, ScyllaGCECluster
+from sdcm.cluster_k8s import eks, gke, mini_k8s
+from sdcm.cluster_k8s.eks import MonitorSetEKS
+from sdcm.cluster_oci import LoaderSetOci, MonitorSetOci, ScyllaOciCluster
+from sdcm.commit_log_check_thread import CommitLogCheckThread
 from sdcm.cql_stress_cassandra_stress_thread import CqlStressCassandraStressThread
+from sdcm.db_stats import PrometheusDBStats
+from sdcm.exceptions import CapacityReservationError, TestFailedByEvents
+from sdcm.gemini_thread import GeminiStressThread
+from sdcm.kafka.kafka_cluster import LocalKafkaCluster
+from sdcm.kafka.kafka_consumer import KafkaCDCReaderThread
+from sdcm.kafka.kafka_producer import KafkaProducerThread, KafkaValidatorThread
+from sdcm.kcl_thread import CompareTablesSizesThread, KclStressThread
+from sdcm.keystore import KeyStore
+from sdcm.logcollector import (
+    BaseSCTLogCollector,
+    CassandraLogCollector,
+    KubernetesAPIServerLogCollector,
+    KubernetesLogCollector,
+    KubernetesMustGatherLogCollector,
+    LoaderLogCollector,
+    MonitorLogCollector,
+    PythonSCTLogCollector,
+    ScyllaLogCollector,
+    SirenManagerLogCollector,
+    VectorStoreLogCollector,
+)
 from sdcm.mgmt import get_scylla_manager_tool
+from sdcm.ndbench_thread import NdBenchStressThread
+from sdcm.nemesis.utils.node_allocator import NemesisNodeAllocator
+from sdcm.nosql_thread import NoSQLBenchStressThread
 from sdcm.provision.aws.az_resolver import (
     AZResolver,
     run_pre_flight_capacity_probe,
 )
-from sdcm.provision.common.fallback import is_az_fallback_enabled, is_region_fallback_enabled
-from sdcm.provision.common.oracle import (
-    ORACLE_IMAGE_PARAMS,
-    ORACLE_INSTANCE_TYPE_PARAMS,
-    ORACLE_USER_PREFIX_SUFFIX,
-)
 from sdcm.provision.aws.capacity_errors import ProvisioningCapacityExhausted, RegionAMINotFoundError, is_capacity_error
 from sdcm.provision.aws.capacity_reservation import SCTCapacityReservation
+from sdcm.provision.aws.dedicated_host import SCTDedicatedHosts
+from sdcm.provision.aws.emr_provisioner import EmrClusterProvisioner, ensure_emr_roles
 from sdcm.provision.aws.region_fallback import (
     cleanup_region,
     enforce_single_region_gate,
     restore_region,
     switch_region,
 )
-from sdcm.kafka.kafka_cluster import LocalKafkaCluster
-from sdcm.provision.aws.emr_provisioner import EmrClusterProvisioner, ensure_emr_roles
-from sdcm.spark_migrator import build_spark4_bootstrap_actions
-from sdcm.kafka.kafka_producer import KafkaProducerThread, KafkaValidatorThread
-from sdcm.provision.aws.dedicated_host import SCTDedicatedHosts
+from sdcm.provision.azure.kms_provider import AzureKmsProvider
 from sdcm.provision.azure.provisioner import AzureProvisioner
-from sdcm.provision.gce.provisioner import GceProvisioner
+from sdcm.provision.azure.utils import azure_provisioner_config
+from sdcm.provision.common.fallback import is_az_fallback_enabled, is_region_fallback_enabled
+from sdcm.provision.common.oracle import (
+    ORACLE_IMAGE_PARAMS,
+    ORACLE_INSTANCE_TYPE_PARAMS,
+    ORACLE_USER_PREFIX_SUFFIX,
+)
 from sdcm.provision.gce import region_fallback as gce_region_fallback
-from sdcm.provision.network_configuration import ssh_connection_ip_type
-from sdcm.provision.oci.provisioner import OciProvisioner
-from sdcm.provision.provisioner import ProvisionError, ProvisionUnrecoverableError, provisioner_factory
+from sdcm.provision.gce.kms_provider import GcpKmsProvider
+from sdcm.provision.gce.provisioner import GceProvisioner
+from sdcm.provision.gce.zone_resolver import GceAZResolver
 from sdcm.provision.helpers.certificate import (
-    create_ca,
-    update_certificate,
-    cleanup_ssl_config,
+    CA_CERT_FILE,
     CLIENT_FACING_CERTFILE,
     CLIENT_FACING_KEYFILE,
-    CA_CERT_FILE,
     SCYLLA_SSL_CONF_DIR,
+    cleanup_ssl_config,
+    create_ca,
+    update_certificate,
 )
+from sdcm.provision.network_configuration import ssh_connection_ip_type
+from sdcm.provision.oci.provisioner import OciProvisioner
+from sdcm.provision.provisioner import (
+    OperationPreemptedError,
+    ProvisionError,
+    ProvisionUnrecoverableError,
+    provisioner_factory,
+)
+from sdcm.remote import LOCALRUNNER, RemoteCmdRunnerBase
 from sdcm.reporting.tooling_reporter import PythonDriverReporter
 from sdcm.scan_operation_thread import ScanOperationThread
-from sdcm.nosql_thread import NoSQLBenchStressThread
-from sdcm.scylla_bench_thread import ScyllaBenchThread
-from sdcm.cassandra_harry_thread import CassandraHarryThread
-from sdcm.teardown_validators import teardown_validators_list
-from sdcm.tombstone_gc_verification_thread import TombstoneGcVerificationThread
-from sdcm.utils.action_logger import get_action_logger
-from sdcm.utils.alternator.consts import NO_LWT_TABLE_NAME
-from sdcm.utils.argus import ReplayOnlyArgusSCTClient, report_scylla_yaml_to_argus
-from sdcm.utils.cloud_catalog.cost import estimate_run_cost
-from sdcm.utils.cost_reporting import report_estimated_cost
-from sdcm.utils.aws_kms import AwsKms
-from sdcm.utils.aws_region import AwsRegion
-from sdcm.utils.aws_utils import (
-    init_monitoring_info_from_params,
-    get_ec2_services,
-    get_common_params,
-    init_db_info_from_params,
-    ec2_ami_get_root_device_name,
-)
-from sdcm.utils.ci_tools import get_job_name, get_job_url
-from sdcm.utils.minicloud import MinicloudConfig, MinicloudManager, is_minicloud_active
-from sdcm.utils.common import (
-    wait_ami_available,
-    download_dir_from_cloud,
-    get_post_behavior_actions,
-    get_testrun_status,
-    download_encrypt_keys,
-    rows_to_list,
-    make_threads_be_daemonic_by_default,
-    change_default_password,
-    parse_python_thread_command,
-    get_data_dir_path,
-)
-from sdcm.utils.parallel_object import ParallelObject
-from sdcm.utils.cql_utils import cql_quote_if_needed
-from sdcm.utils.database_query_utils import PartitionsValidationAttributes, fetch_all_rows
-from sdcm.utils.features import is_tablets_feature_enabled
-from sdcm.utils.get_username import get_username
-from sdcm.utils.decorators import log_run_info, retrying, measure_time, optional_stage
-from sdcm.utils.git import get_git_commit_id, get_git_status_info, clone_repo
-from sdcm.utils.ldap import (
-    LDAP_USERS,
-    LDAP_PASSWORD,
-    LDAP_ROLE,
-    LDAP_BASE_OBJECT,
-    LdapConfigurationError,
-    LdapServerType,
-)
-from sdcm.utils.log import configure_logging, handle_exception
-from sdcm.utils.issues import SkipPerIssues
-from sdcm.nemesis.utils.node_allocator import NemesisNodeAllocator
-from sdcm.db_stats import PrometheusDBStats
 from sdcm.sct_config import init_and_verify_sct_config
 from sdcm.sct_events import Severity
+from sdcm.sct_events.events_analyzer import stop_events_analyzer
+from sdcm.sct_events.file_logger import get_events_grouped_by_category, get_logger_event_summary
+from sdcm.sct_events.grafana import start_posting_grafana_annotations
 from sdcm.sct_events.setup import (
+    enable_default_filters,
     enable_teardown_filters,
     start_events_device,
     stop_events_device,
-    enable_default_filters,
 )
-from sdcm.sct_events.system import InfoEvent, TestFrameworkEvent, TestResultEvent, TestTimeoutEvent
-from sdcm.sct_events.file_logger import get_events_grouped_by_category, get_logger_event_summary
-from sdcm.sct_events.events_analyzer import stop_events_analyzer
-from sdcm.sct_events.grafana import start_posting_grafana_annotations
+from sdcm.sct_events.system import (
+    InfoEvent,
+    SpotTerminationEvent,
+    TestFrameworkEvent,
+    TestResultEvent,
+    TestTimeoutEvent,
+)
+from sdcm.scylla_bench_thread import ScyllaBenchThread
+from sdcm.spark_migrator import build_spark4_bootstrap_actions
+from sdcm.stress.latte_thread import LatteStressThread
 from sdcm.stress_thread import (
     CassandraStressThread,
     apply_gemini_stress_duration,
     extract_gemini_seed,
     get_timeout_from_stress_cmd,
 )
-from sdcm.gemini_thread import GeminiStressThread
+from sdcm.teardown_validators import teardown_validators_list
+from sdcm.tombstone_gc_verification_thread import TombstoneGcVerificationThread
+from sdcm.utils import alternator
+from sdcm.utils.action_logger import get_action_logger
+from sdcm.utils.alternator.consts import NO_LWT_TABLE_NAME
+from sdcm.utils.argus import ReplayOnlyArgusSCTClient, report_scylla_yaml_to_argus
+from sdcm.utils.auth_context import temp_authenticator
+from sdcm.utils.aws_kms import AwsKms
+from sdcm.utils.aws_region import AwsRegion
+from sdcm.utils.aws_utils import (
+    ec2_ami_get_root_device_name,
+    get_common_params,
+    get_ec2_services,
+    init_db_info_from_params,
+    init_monitoring_info_from_params,
+)
+from sdcm.utils.ci_tools import get_job_name, get_job_url
+from sdcm.utils.cloud_catalog.cost import estimate_run_cost
+from sdcm.utils.common import (
+    change_default_password,
+    download_dir_from_cloud,
+    download_encrypt_keys,
+    get_data_dir_path,
+    get_post_behavior_actions,
+    get_testrun_status,
+    make_threads_be_daemonic_by_default,
+    parse_python_thread_command,
+    rows_to_list,
+    wait_ami_available,
+)
+from sdcm.utils.cost_reporting import report_estimated_cost
+from sdcm.utils.cql_utils import cql_quote_if_needed
+from sdcm.utils.database_query_utils import PartitionsValidationAttributes, fetch_all_rows
+from sdcm.utils.decorators import log_run_info, measure_time, optional_stage, retrying
+from sdcm.utils.features import is_tablets_feature_enabled
+from sdcm.utils.gce_utils import get_gce_compute_instances_client
+from sdcm.utils.get_username import get_username
+from sdcm.utils.git import clone_repo, get_git_commit_id, get_git_status_info
+from sdcm.utils.hdrhistogram import (
+    make_hdrhistogram_summary,
+    make_hdrhistogram_summary_by_interval,
+)
+from sdcm.utils.issues import SkipPerIssues
+from sdcm.utils.ldap import (
+    LDAP_BASE_OBJECT,
+    LDAP_PASSWORD,
+    LDAP_ROLE,
+    LDAP_USERS,
+    LdapConfigurationError,
+    LdapServerType,
+)
+from sdcm.utils.log import configure_logging, handle_exception
 from sdcm.utils.log_time_consistency import DbLogTimeConsistencyAnalyzer
+from sdcm.utils.minicloud.config import MinicloudConfig
+from sdcm.utils.minicloud.endpoint import is_minicloud_active
+from sdcm.utils.minicloud.manager import MinicloudManager, resolve_minicloud_sizing
+from sdcm.utils.minicloud.sizing import load_sizing_record, submit_minicloud_sizing_to_argus
 from sdcm.utils.net import get_my_ip, get_sct_runner_ip
+from sdcm.utils.object_storage import object_storage_endpoints
 from sdcm.utils.operations_thread import ThreadParams
+from sdcm.utils.parallel_object import ParallelObject
+from sdcm.utils.raft.common import validate_raft_on_nodes
 from sdcm.utils.replication_strategy_utils import LocalReplicationStrategy, NetworkTopologyReplicationStrategy
+from sdcm.utils.sstable.s3_uploader import upload_system_table_to_s3
+from sdcm.utils.subtest_utils import SUBTESTS_FAILURES
 from sdcm.utils.tablets.common import TabletsConfiguration
 from sdcm.utils.threads_and_processes_alive import (
     gather_live_processes_and_dump_to_file,
@@ -203,41 +243,12 @@ from sdcm.utils.version_utils import (
     ComparableScyllaVersion,
     get_relocatable_pkg_url,
 )
+from sdcm.xcloud.api_client import ScyllaCloudAPIClient
 from sdcm.ycsb_thread import YcsbStressThread
-from sdcm.ndbench_thread import NdBenchStressThread
-from sdcm.kcl_thread import KclStressThread, CompareTablesSizesThread
-from sdcm.stress.latte_thread import LatteStressThread
-from sdcm.cdclog_reader_thread import CDCLogReaderThread
-from sdcm.logcollector import (
-    CassandraLogCollector,
-    KubernetesAPIServerLogCollector,
-    KubernetesLogCollector,
-    KubernetesMustGatherLogCollector,
-    LoaderLogCollector,
-    MonitorLogCollector,
-    BaseSCTLogCollector,
-    PythonSCTLogCollector,
-    ScyllaLogCollector,
-    SirenManagerLogCollector,
-    VectorStoreLogCollector,
-)
-from sdcm.utils import alternator
-from sdcm.utils.sstable.s3_uploader import upload_system_table_to_s3
-from sdcm.remote import RemoteCmdRunnerBase, LOCALRUNNER
-from sdcm.utils.gce_utils import get_gce_compute_instances_client
-from sdcm.utils.auth_context import temp_authenticator
-from sdcm.keystore import KeyStore
-from sdcm.utils.hdrhistogram import (
-    make_hdrhistogram_summary,
-    make_hdrhistogram_summary_by_interval,
-)
-from sdcm.utils.raft.common import validate_raft_on_nodes
-from sdcm.commit_log_check_thread import CommitLogCheckThread
-from sdcm.kafka.kafka_consumer import KafkaCDCReaderThread
 from test_lib.compaction import CompactionStrategy
-from sdcm.exceptions import TestFailedByEvents, CapacityReservationError
-from sdcm.utils.subtest_utils import SUBTESTS_FAILURES
 
+# latte --duration/-d with a time value (240m, 1h30m); a cycle count has no unit and is left alone
+LATTE_TIME_DURATION_RE = r"\s(?:--duration|-d)[ =](?:\d+[smhd])+(?=\s|$)"
 CLUSTER_CLOUD_IMPORT_ERROR = ""
 try:
     import cluster_cloud
@@ -261,7 +272,19 @@ TEST_LOG = logging.getLogger(__name__)
 # timeout for the full scylla-doctor collection during failure handling
 SCYLLA_DOCTOR_TEARDOWN_TIMEOUT = 30 * 60
 
+# scylla-server helper that runs a system-wide `perf record`, rotating its output daily
+PERF_COLLECTOR_SERVICE = "scylla-perf-collector"
+
 PYTHON_THREAD_LIST = (KafkaCDCReaderThread, KafkaProducerThread, KafkaValidatorThread)
+
+
+def _chained_preemption(exc: BaseException | None) -> OperationPreemptedError | None:
+    """The OperationPreemptedError in *exc*'s cause/context chain, if any."""
+    while exc is not None:
+        if isinstance(exc, OperationPreemptedError):
+            return exc
+        exc = exc.__cause__ or exc.__context__
+    return None
 
 
 def teardown_on_exception(method):
@@ -292,6 +315,10 @@ def teardown_on_exception(method):
                 exception=exc,
                 severity=severity,
             ).publish_or_dump()
+            # A spot preemption that reached setUp is final - the on-demand fallback already had its chance - so
+            # report it as one: `spot-retry-decision` only reads SpotTerminationEvent (SCT-707).
+            if preemption := _chained_preemption(exc):
+                SpotTerminationEvent(node="provisioning", message=str(preemption)).publish_or_dump()
             TEST_LOG.exception("Exception in %s. Will call tearDown", method.__name__)
             # Try to initialize Argus if it hasn't been done yet, so the failure
             # is reported with proper TEST_ERROR status.
@@ -451,6 +478,8 @@ class ClusterTester(unittest.TestCase):
         self.test_config = TestConfig()
         self.prepare_phase_active = threading.Event()
         self.minicloud: MinicloudManager | None = None
+        # a minicloud size param was `auto`: setUp() resolved it, init_resources() reports the sizes
+        self.minicloud_auto_sizing = False
 
     def _init_test_duration(self):
         self._stress_duration: int = self.params.get("stress_duration")
@@ -588,9 +617,7 @@ class ClusterTester(unittest.TestCase):
         return versions
 
     def generate_scylla_server_package(self) -> Package:
-        """
-        Used for offline tests for tracking scylla versions in Argus.
-        """
+        """Used for offline tests for tracking scylla versions in Argus."""
         scylla_version = self.db_cluster.nodes[0].scylla_version_detailed
 
         expr_with_build_id = re.compile(
@@ -740,19 +767,7 @@ class ClusterTester(unittest.TestCase):
         try:
             stat_map = {"SUCCESS": TestStatus.PASSED, "FAILED": TestStatus.FAILED}
 
-            last_events_limit = 100
-            last_events = get_events_grouped_by_category(
-                limit=last_events_limit, _registry=self.events_processes_registry
-            )
-            events_sorted = []
-            events_summary = get_logger_event_summary()
-            for severity, messages in last_events.items():
-                event_category = EventsInfo(
-                    severity=severity, total_events=events_summary.get(severity, 0), messages=messages
-                )
-                events_sorted.append(event_category)
-            self.test_config.argus_client().submit_events(events_sorted)
-
+            last_events = get_events_grouped_by_category(limit=100, _registry=self.events_processes_registry)
             test_status = stat_map.get(self.get_test_status(), TestStatus.FAILED)
             if test_status == TestStatus.FAILED and self._is_test_error(last_events):
                 test_status = TestStatus.TEST_ERROR
@@ -760,7 +775,7 @@ class ClusterTester(unittest.TestCase):
 
             self.test_config.argus_client().finalize_sct_run()
         except Exception:
-            self.log.error("Error committing test events to Argus", exc_info=True)
+            self.log.error("Error finalizing test run in Argus", exc_info=True)
 
     def argus_collect_logs(self, log_links: dict[str, list[str] | str]):
         try:
@@ -984,11 +999,16 @@ class ClusterTester(unittest.TestCase):
         min_nodes_dc = min(n_db_nodes)
 
         # In case tablets are enabled, it's better to set RF smaller than dc-nodes-number, so decommission is allowed.
-        rf_candidate = (
-            max([min_nodes_dc - 1, 1]) if is_tablets_feature_enabled(self.db_cluster.nodes[0]) else min_nodes_dc
-        )
+        tablets_enabled = is_tablets_feature_enabled(self.db_cluster.nodes[0])
+        rf_candidate = max([min_nodes_dc - 1, 1]) if tablets_enabled else min_nodes_dc
         # NOTE: use RF=3 at max to avoid problems on big setups
-        return min(rf_candidate, 3)
+        rf_candidate = min(rf_candidate, 3)
+        scylla_yaml = self.params.get("append_scylla_yaml") or {}
+        racks_enforced = scylla_yaml.get("rf_rack_valid_keyspaces") or scylla_yaml.get("enforce_rack_list")
+        if tablets_enabled and racks_enforced:
+            # either option makes Scylla reject a tablets keyspace with RF above the rack count
+            rf_candidate = min(rf_candidate, max(self.db_cluster.racks_count, 1))
+        return rf_candidate
 
     @property
     def test_id(self):
@@ -1051,6 +1071,24 @@ class ClusterTester(unittest.TestCase):
         if summary.get("ERROR", 0) or summary.get("CRITICAL", 0):
             return "FAILED"
         return "SUCCESS"
+
+    @contextlib.contextmanager
+    def subTest(self, *args, **params):
+        """`unittest.TestCase.subTest` that lets a critical failure end the test.
+
+        unittest records any exception of a subtest as that subtest's failure and goes on with the next one, so
+        `kill_test` (a spot reclaim, the test duration running out) would only fail one subtest, and the rest
+        would run against dead nodes until the job timeout. The failure is still recorded on the subtest.
+        """
+        critical = None
+        with super().subTest(*args, **params):
+            try:
+                yield
+            except CriticalTestFailure as exc:
+                critical = exc
+                raise
+        if critical:
+            raise critical
 
     def kill_test(self, backtrace_with_reason):
         test_pid = os.getpid()
@@ -1263,6 +1301,9 @@ class ClusterTester(unittest.TestCase):
         self.start_time = time.time()
         self.teardown_started = False
         self._init_params()
+        if is_minicloud_active(self.params):
+            # before init_argus_run(), so the config stored in Argus holds the numbers
+            self.minicloud_auto_sizing = resolve_minicloud_sizing(self.params)
         reuse_cluster_id = self.params.get("reuse_cluster")
         if reuse_cluster_id:
             self.test_config.reuse_cluster(True)
@@ -1312,6 +1353,10 @@ class ClusterTester(unittest.TestCase):
 
         if self.params.get("backup_bucket_backend") == "azure":
             self.test_config.set_backup_azure_blob_credentials()
+
+        # every OCI backup credentials consumer (Scylla native S3, manager agent, bucket access) needs the endpoint
+        if self.params.get("cluster_backend") == "oci" and object_storage_endpoints(self.params):
+            self.test_config.set_backup_oci_credentials()
 
         self.test_config.BACKTRACE_DECODING = self.params.get("backtrace_decoding")
         if self.test_config.BACKTRACE_DECODING:
@@ -1388,9 +1433,10 @@ class ClusterTester(unittest.TestCase):
             self.download_db_packages()
         if self.is_encrypt_keys_needed:
             self.download_encrypt_keys()
-        self.prepare_kms_host()
+        if not is_minicloud_active(self.params):
+            self.prepare_kms_host()
+            self.prepare_gcp_kms()
         self.prepare_azure_kms()
-        self.prepare_gcp_kms()
 
         self.nemesis_allocator = NemesisNodeAllocator(self)
 
@@ -1457,6 +1503,10 @@ class ClusterTester(unittest.TestCase):
 
             for future in as_completed(futures):
                 future.result()
+
+            if self.loaders and self.monitors:
+                # The monitors' setup may have written the loader targets before the loaders picked their port
+                self.monitors.reconfigure_scylla_monitoring()
 
             if self.params.get("use_ldap") and self.params.get("ldap_server_type") == LdapServerType.MS_AD:
                 if self.loaders:
@@ -1917,6 +1967,7 @@ class ClusterTester(unittest.TestCase):
                     test_id=test_id,
                     region=region,
                     availability_zone=self.params.get("availability_zone"),
+                    fallback_to_next_availability_zone=is_az_fallback_enabled(self.params),
                 )
             )
         if db_info["n_nodes"] is None:
@@ -2369,31 +2420,29 @@ class ClusterTester(unittest.TestCase):
         )
         user_credentials = self.params.get("user_credentials_path")
         self.credentials.append(UserRemoteCredentials(key_file=user_credentials))
-        params = dict(
-            n_nodes=len(baremetal_info["db_nodes"]["node_list"]),
-            public_ips=[n["public_ip"] for n in baremetal_info["db_nodes"]["node_list"]],
-            private_ips=[n["private_ip"] for n in baremetal_info["db_nodes"]["node_list"]],
+
+        def role(section: str) -> dict:
+            hosts = baremetal_info[section]
+            return dict(
+                n_nodes=len(hosts["node_list"]),
+                # a lab host often has its private address only
+                public_ips=[host.get("public_ip", host["private_ip"]) for host in hosts["node_list"]],
+                private_ips=[host["private_ip"] for host in hosts["node_list"]],
+                access_names=[host.get("access") for host in hosts["node_list"]],
+                ssh_username=hosts["username"],
+                ip_ssh_connections=hosts.get("ip_ssh_connections"),
+            )
+
+        common = dict(
             user_prefix=self.params.get("user_prefix"),
             credentials=self.credentials,
-            ssh_username=baremetal_info["db_nodes"]["username"],
             params=self.params,
             region_names=["dummy_region"],
         )
-        self.db_cluster = cluster_baremetal.ScyllaPhysicalCluster(**params)
-
-        params["n_nodes"] = len(baremetal_info["loader_nodes"]["node_list"])
-        params["public_ips"] = [n["public_ip"] for n in baremetal_info["loader_nodes"]["node_list"]]
-        params["private_ips"] = [n["private_ip"] for n in baremetal_info["loader_nodes"]["node_list"]]
-        params["ssh_username"] = baremetal_info["loader_nodes"]["username"]
-        self.loaders = cluster_baremetal.LoaderSetPhysical(**params)
-
-        params["n_nodes"] = len(baremetal_info["monitor_nodes"]["node_list"])
-        params["public_ips"] = [n["public_ip"] for n in baremetal_info["monitor_nodes"]["node_list"]]
-        params["private_ips"] = [n["private_ip"] for n in baremetal_info["monitor_nodes"]["node_list"]]
-        params["ssh_username"] = baremetal_info["monitor_nodes"]["username"]
+        self.db_cluster = cluster_baremetal.ScyllaPhysicalCluster(**common, **role("db_nodes"))
+        self.loaders = cluster_baremetal.LoaderSetPhysical(**common, **role("loader_nodes"))
         self.monitors = cluster_baremetal.MonitorSetPhysical(
-            **params,
-            targets=dict(db_cluster=self.db_cluster, loaders=self.loaders),
+            **common, **role("monitor_nodes"), targets=dict(db_cluster=self.db_cluster, loaders=self.loaders)
         )
 
     def get_cluster_k8s_local_kind_cluster(self):
@@ -2937,6 +2986,22 @@ class ClusterTester(unittest.TestCase):
             self.monitors.targets["db_cluster"] = self.db_cluster
             self.monitors.promproxy_config = self.db_cluster.get_promproxy_config()
 
+    def _report_minicloud_sizing(self, config: MinicloudConfig) -> None:
+        """Publish the host figures and the guest sizes derived from them, when a size knob was `auto`."""
+        if not self.minicloud_auto_sizing:
+            return
+        if record := load_sizing_record(config):
+            InfoEvent(message=f"minicloud sizing derived from the host: {json.dumps(record)}").publish()
+            try:
+                submit_minicloud_sizing_to_argus(self.test_config.argus_client(), record)
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("cannot submit the minicloud sizing to Argus: %s", exc)
+            return
+        memory, vcpus = config.lightweight_flag_values()
+        InfoEvent(
+            message=f"minicloud sizes adopted from a running minicloud, probe not recorded: memory={memory} vcpus={vcpus}"
+        ).publish()
+
     def init_resources(self, loader_info=None, db_info=None, monitor_info=None):
         if loader_info is None:
             loader_info = {
@@ -2986,9 +3051,13 @@ class ClusterTester(unittest.TestCase):
                 manager.prepare_regions()
                 # read the capacity reservations again, now from minicloud
                 SCTCapacityReservation.get_cr_from_aws(self.params)
+                # the KMS setup calls AWS through boto3, so on minicloud it waits for the endpoint
+                self.prepare_kms_host()
             elif cluster_backend in ("gce", "gce-siren"):
                 manager.prepare_gce_network()
+                self.prepare_gcp_kms()
             self.minicloud = manager
+            self._report_minicloud_sizing(cfg)
 
         self.get_cluster_kafka()
         self.get_cluster_emr()
@@ -3256,15 +3325,17 @@ class ClusterTester(unittest.TestCase):
         stats_aggregate_cmds=True,
         stop_test_on_failure=True,
         node_list=None,
+        extra_files_to_stage=None,
+        record_hdr=True,
+        loader=None,
         **_,
     ):
         if duration:
             timeout = self.get_duration(duration)
+            stress_cmd = re.sub(LATTE_TIME_DURATION_RE, f" --duration {duration}m", stress_cmd)
         elif self._stress_duration and (" --duration" in stress_cmd or " -d" in stress_cmd):
             timeout = self.get_duration(self._stress_duration)
-            stress_cmd = re.sub(
-                r"\s(?:--duration|-d)[ =]\d+[smhd]\s", f" --duration {self._stress_duration}m ", stress_cmd
-            )
+            stress_cmd = re.sub(LATTE_TIME_DURATION_RE, f" --duration {self._stress_duration}m", stress_cmd)
         else:
             timeout = get_timeout_from_stress_cmd(stress_cmd) or self.get_duration(duration)
 
@@ -3278,6 +3349,9 @@ class ClusterTester(unittest.TestCase):
             round_robin=round_robin,
             stop_test_on_failure=stop_test_on_failure,
             params=self.params,
+            extra_files_to_stage=extra_files_to_stage,
+            record_hdr=record_hdr,
+            loader=loader,
         ).run()
 
     def run_hydra_kcl_thread(
@@ -3562,7 +3636,6 @@ class ClusterTester(unittest.TestCase):
         e.g.
         {"dc_name1": 4, "dc_name2": 6, "<dc_name>": <int>...}
         """
-
         execution_node, validation_node = self.db_cluster.nodes[0], self.db_cluster.nodes[-1]
         with self.db_cluster.cql_connection_patient(execution_node) as session:
             if isinstance(replication_factor, int):
@@ -3893,26 +3966,6 @@ class ClusterTester(unittest.TestCase):
         self.log.debug("All rows have been copied from %s to %s", src_table, dest_table)
         return True
 
-    def get_tables_id_of_keyspace(self, session, keyspace_name):
-        query = f"SELECT id FROM system_schema.tables WHERE keyspace_name='{keyspace_name}' "
-        table_id = self.rows_to_list(session.execute(query))
-        return table_id[0]
-
-    def get_tables_name_of_keyspace(self, session, keyspace_name):
-        query = f"SELECT table_name FROM system_schema.tables WHERE keyspace_name='{keyspace_name}' "
-        table_id = self.rows_to_list(session.execute(query))
-        return table_id[0]
-
-    def get_truncated_time_from_system_local(self, session):
-        query = "SELECT truncated_at FROM system.local"
-        truncated_time = self.rows_to_list(session.execute(query))
-        return truncated_time
-
-    def get_truncated_time_from_system_truncated(self, session, table_id):
-        query = f"SELECT truncated_at FROM system.truncated WHERE table_uuid={table_id}"
-        truncated_time = self.rows_to_list(session.execute(query))
-        return truncated_time[0]
-
     def get_describecluster_info(self) -> Optional[ClusterInformation]:
         """
         Runs the 'nodetool describecluster' command on a node.
@@ -3969,13 +4022,24 @@ class ClusterTester(unittest.TestCase):
         cluster.stop_nemesis(timeout=1800)
 
     @silence()
+    def stop_kms_key_rotation_threads(self, cluster):
+        cluster.stop_kms_key_rotation_threads()
+
+    @silence()
     def stop_resources_stop_tasks_threads(self, cluster):
-        # TODO: this should be run in parallel
-        for node in cluster.nodes:
+        nodes = list(cluster.nodes)
+        for node in nodes:
             node.stop_task_threads()
-        for node in cluster.nodes:
+
+        def wait_till_tasks_threads_are_stopped(node):
             with silence(parent=self, name=f"stop_resources_stop_tasks_threads(cluster={cluster!s})"):
                 node.wait_till_tasks_threads_are_stopped()
+
+        # the waits are mostly local, for threads that already got the stop signal, so the cap only keeps
+        # a cluster of hundreds of nodes from getting a thread for each node
+        ParallelObject(objects=nodes, timeout=None, num_workers=50, disable_logging=True).run(
+            wait_till_tasks_threads_are_stopped, ignore_exceptions=True
+        )
 
     @silence()
     def get_backtraces(self, cluster):
@@ -4276,10 +4340,53 @@ class ClusterTester(unittest.TestCase):
 
         self.log.info("Failure statistics collection completed")
 
+    def stop_perf_collector(self):
+        """Stop scylla-server's perf-collector helper on the DB nodes.
+
+        The helper (scylladb/scylladb#30076) runs a system-wide `perf record`, which keeps
+        sampling and writing to disk for as long as it runs, and only finalizes a recording
+        on its daily rotation or on exit. Teardown is where the perf data of a performance
+        run gets finalized and collected, so stop the collector before any of it happens
+        instead of leaving it recording over the teardown itself.
+
+        A node that has no such service (older Scylla) or no systemd to ask about it
+        (the containerized backends, and xcloud which exposes no ssh login info) is skipped.
+        Failing to stop it is logged and not raised: the measurement is already over by
+        teardown, and one unreachable node must not keep the collector running on the rest.
+        """
+        self._set_perf_collector_running(running=False)
+
+    def start_perf_collector(self):
+        """Start the perf-collector helper again on DB nodes that outlive the test.
+
+        A kept or reused cluster would otherwise stay without samples until its nodes are
+        rebooted, which is not what the next run on it, or whoever investigates it, expects.
+        """
+        self._set_perf_collector_running(running=True)
+
+    def _set_perf_collector_running(self, running: bool):
+        if not self.db_cluster:
+            return
+        action, doing = ("start", "starting") if running else ("stop", "stopping")
+
+        def on_node(node):
+            if node.is_kubernetes() or node.is_docker() or not node.ssh_login_info or node.spot_reclaimed:
+                self.log.debug("%s: no systemd access, skipping %s", node.name, PERF_COLLECTOR_SERVICE)
+                return
+            try:
+                if not node.is_service_exists(service_name=PERF_COLLECTOR_SERVICE):
+                    self.log.debug("%s: %s service is not installed", node.name, PERF_COLLECTOR_SERVICE)
+                    return
+                self.log.info("%s: %s %s service", node.name, doing, PERF_COLLECTOR_SERVICE)
+                service_action = node.start_service if running else node.stop_service
+                service_action(service_name=PERF_COLLECTOR_SERVICE, ignore_status=True)
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("%s: failed to %s %s: %s", node.name, action, PERF_COLLECTOR_SERVICE, exc)
+
+        self.db_cluster.run_func_parallel(func=on_node)
+
     def save_schema(self):
-        """
-        Saves the node's schema including internal metadata.
-        """
+        """Saves the node's schema including internal metadata."""
         if self.db_cluster is None:
             self.log.error("Didn't find the nodes in the cluster for saving the schema and schema with internals")
             return
@@ -4334,6 +4441,12 @@ class ClusterTester(unittest.TestCase):
         # diagnostic commands (gather_failure_statistics, validators) hang indefinitely.
         if self.db_cluster:
             self.stop_nemesis(self.db_cluster)
+            # Right after the nemeses: the AWS loop takes nodes from the nemesis allocator to check them over SSH
+            self.stop_kms_key_rotation_threads(self.db_cluster)
+        # After stop_nemesis() on purpose: a nemesis rebooting a node brings the collector
+        # back up with it (scylla_setup enables it at boot), so stopping it any earlier can be undone.
+        with silence(parent=self, name="Stopping perf-collector"):
+            self.stop_perf_collector()
         with silence(parent=self, name="Enabling teardown filters"):
             enable_teardown_filters()
         with silence(parent=self, name="Sending test end event"):
@@ -4378,6 +4491,10 @@ class ClusterTester(unittest.TestCase):
             self.collect_test_artifacts()
         time.sleep(1)  # Sleep is needed to let events from artifact collection being processed
         self.clean_resources()
+        # clean_resources() drops db_cluster once it is destroyed, so it is still set only for
+        # nodes that outlive the test (kept, kept on failure, or post behavior not executed)
+        with silence(parent=self, name="Starting perf-collector on the kept cluster"):
+            self.start_perf_collector()
         time.sleep(1)  # Sleep is needed to let final event being saved into files
         self.argus_collect_gemini_results()
         self.destroy_localhost()
@@ -4497,9 +4614,7 @@ class ClusterTester(unittest.TestCase):
 
     @pytest.fixture(autouse=True, name="argus_finalize")
     def fixture_argus_finalize(self):
-        """
-        Fixture to handle Argus cleanup operations after test completion.
-        """
+        """Fixture to handle Argus cleanup operations after test completion."""
         yield
         self.argus_finalize_test_run()
         if hasattr(self, "argus_heartbeat_stop_signal"):
@@ -4585,9 +4700,7 @@ class ClusterTester(unittest.TestCase):
         return write_queue
 
     def alter_table_encryption(self, table, scylla_encryption_options=None, upgradesstables=True):
-        """
-        Update table encryption
-        """
+        """Update table encryption"""
         if not scylla_encryption_options:
             self.log.debug(
                 "scylla_encryption_options is not set, skipping to enable encryption at-rest for all test tables"
@@ -4760,7 +4873,7 @@ class ClusterTester(unittest.TestCase):
         sleep_time=60,
     ):
         """
-        wait for any prometheus metric to have data in it
+        Wait for any prometheus metric to have data in it
 
         example: wait 5 mins for cassandra stress to start writing:
 
@@ -5113,9 +5226,7 @@ class ClusterTester(unittest.TestCase):
 
     @property
     def all_db_nodes(self) -> list[BaseNode]:
-        """
-        Returns a list of all DB nodes from the DB cluster.
-        """
+        """Returns a list of all DB nodes from the DB cluster."""
         return list(self.db_cluster.nodes) if self.db_cluster else []
 
     def download_artifacts_from_s3(self):

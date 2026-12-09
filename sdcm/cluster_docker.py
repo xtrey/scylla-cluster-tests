@@ -11,17 +11,19 @@
 #
 # Copyright (c) 2020 ScyllaDB
 
+import logging
 import os
 import re
-import logging
 import shutil
 import time
+from functools import cached_property
 from pathlib import Path
 from textwrap import dedent
-from typing import Optional, Union, Dict
-from functools import cached_property
+from typing import Dict, Optional, Union
 
 from sdcm import cluster
+from sdcm.cluster_cassandra import BaseCassandraCluster, CassandraNodeMixin
+from sdcm.nemesis.utils.node_allocator import mark_new_nodes_as_running_nemesis
 from sdcm.provision.helpers.certificate import (
     CA_CERT_FILE,
     JKS_TRUSTSTORE_FILE,
@@ -35,16 +37,14 @@ from sdcm.sct_config import simulated_racks_enabled
 from sdcm.sct_events.database import DatabaseLogEvent
 from sdcm.sct_events.filters import DbEventsFilter
 from sdcm.utils.docker_utils import (
-    get_docker_bridge_gateway,
     Container,
     ContainerManager,
     DockerException,
     _default_docker_client,
+    get_docker_bridge_gateway,
 )
 from sdcm.utils.health_checker import check_nodes_status
-from sdcm.nemesis.utils.node_allocator import mark_new_nodes_as_running_nemesis
 from sdcm.utils.net import get_my_public_ip
-from sdcm.cluster_cassandra import BaseCassandraCluster, CassandraNodeMixin
 from sdcm.utils.vector_store_utils import VectorStoreClusterMixin, VectorStoreNodeMixin
 
 DEFAULT_SCYLLA_DB_IMAGE = "scylladb/scylla-nightly"
@@ -458,7 +458,6 @@ class DockerCluster(cluster.BaseCluster):
 
     def _get_new_node_indexes(self, count):
         """Return `count' indexes which will fill gaps or/and continue existent indexes in `self.nodes' list."""
-
         return sorted(set(range(len(self.nodes) + count)) - set(node.node_index for node in self.nodes))
 
     def _create_nodes(self, count, enable_auto_bootstrap=False, after_config=None, rack=None):
@@ -811,7 +810,8 @@ class VectorStoreSetDocker(VectorStoreClusterMixin, DockerCluster):
             return
 
         self.log.info("Reconfiguring Vector Store with Scylla node information")
-        for node in self.nodes:
+
+        def _reconfigure_node(node):
             try:
                 if ContainerManager.is_running(node, "node"):
                     self.log.debug("Stopping container %s for reconfiguration", node.name)
@@ -819,10 +819,15 @@ class VectorStoreSetDocker(VectorStoreClusterMixin, DockerCluster):
                 ContainerManager.destroy_container(node, "node")
                 ContainerManager.run_container(node, "node")
                 ContainerManager.wait_for_status(node, "node", status="running")
-                self.log.debug("Successfully reconfigured container %s", node.name)
+                node.invalidate_ip_address_cache()
+                node.reset_vector_store_client()
+                self.log.debug("Successfully reconfigured container %s at %s", node.name, node.vector_store_uri)
             except Exception as e:  # noqa: BLE001
                 self.log.error("Failed to reconfigure container %s: %s", node.name, e)
                 raise
+
+        # run_func_parallel re-raises the first failure once every node has finished.
+        self.run_func_parallel(func=_reconfigure_node)
 
     def _create_node(self, node_index, container=None, after_config=None, rack=0):
         node = VectorStoreDockerNode(
@@ -1134,6 +1139,10 @@ class MonitorSetDocker(cluster.BaseMonitorSet, DockerCluster):
     @staticmethod
     def install_scylla_monitoring_prereqs(node):
         pass  # since running local, don't install anything, just the monitor
+
+    @staticmethod
+    def preflight_check(node):
+        pass  # the stack runs on the runner, which isn't SCT's to check or prune
 
     def install_scylla_manager(self, node):
         """Start manager server + manager-db as Docker containers."""

@@ -1,21 +1,21 @@
-import logging
-import datetime
-import time
 import base64
+import datetime
+import logging
+import time
 from typing import Sequence
 
 import boto3
+from botocore.exceptions import ClientError, NoRegionError
 from mypy_boto3_ec2 import EC2Client, EC2ServiceResource
 from mypy_boto3_ec2.service_resource import Instance
 from mypy_boto3_ec2.type_defs import TagSpecificationTypeDef
-from botocore.exceptions import ClientError, NoRegionError
 
 from sdcm.provision.aws.capacity_reservation import SCTCapacityReservation
 from sdcm.provision.aws.dedicated_host import SCTDedicatedHosts
-from sdcm.utils.decorators import retrying
-from sdcm.utils.aws_utils import tags_as_ec2_tags
 from sdcm.test_config import TestConfig
+from sdcm.utils.aws_utils import tags_as_ec2_tags
 from sdcm.utils.common import list_placement_groups_aws
+from sdcm.utils.decorators import retrying
 
 LOGGER = logging.getLogger(__name__)
 
@@ -102,7 +102,6 @@ class EC2ClientWrapper:
         Create a spot instance request
         :return: list of request id-s
         """
-
         params = dict(
             DryRun=False,
             InstanceCount=count,
@@ -185,9 +184,7 @@ class EC2ClientWrapper:
         return request_id
 
     def _is_request_fulfilled(self, request_ids):
-        """
-        Check request status
-        """
+        """Check request status"""
         resp = self._client.describe_spot_instance_requests(SpotInstanceRequestIds=request_ids)
         for req in resp["SpotInstanceRequests"]:
             if req["Status"]["Code"] != STATUS_FULFILLED or req["State"] != "active":
@@ -218,9 +215,7 @@ class EC2ClientWrapper:
         return [req["InstanceId"] for req in resp["SpotInstanceRequests"]], resp
 
     def _is_fleet_request_fulfilled(self, request_id):
-        """
-        Check fleet request status
-        """
+        """Check fleet request status"""
         resp = self._client.describe_spot_fleet_requests(SpotFleetRequestIds=[request_id])
         for req in resp["SpotFleetRequestConfigs"]:
             if (
@@ -280,9 +275,7 @@ class EC2ClientWrapper:
 
     @retrying(n=5, sleep_time=10, allowed_exceptions=(ClientError,), message="Waiting for instance is available")
     def add_tags(self, instance_ids: list[str] | list[Instance] | str | Instance, tags: dict = None) -> None:
-        """
-        Add tags to instances
-        """
+        """Add tags to instances"""
         if not isinstance(instance_ids, list):
             instance_ids = [instance_ids]
         instance_ids = [
@@ -388,7 +381,6 @@ class EC2ClientWrapper:
         :param tag_specifications: tags to be added to the instances
         :return: list of instance id-s
         """
-
         assert tag_specifications, "Tag specifications is a must for all instances creation api"
 
         # Tags here live inside the fleet's LaunchSpecifications[].TagSpecifications, where AWS only accepts
@@ -430,9 +422,7 @@ class EC2ClientWrapper:
         return instances
 
     def terminate_instances(self, instance_ids):
-        """
-        Terminate instances
-        """
+        """Terminate instances"""
         self._client.terminate_instances(InstanceIds=instance_ids)
 
     def get_subnet_info(self, subnet_id):

@@ -18,6 +18,7 @@ automatic `SCT_*` environment form (the code reads no bare `MINICLOUD_*` variabl
 | `n_vector_store_nodes` | 1 guest each | Vector-store tests |
 | `cluster_target_size` | 1 guest per node above `n_db_nodes` | **This**, not `n_db_nodes`, is what the memory gate budgets for a growing test |
 | `add_node_cnt` | none directly | How many nodes are added per step; smaller means more steps, longer run |
+| `nemesis_add_node_cnt` | 1 db guest each, per nemesis thread whose selection can hold a `disruptive` nemesis | The gate counts the nodes a nemesis can add. Set it to `0` for a run whose nemeses add no node |
 
 `GUEST_NODE_COUNT_PARAMS` and `ORACLE_GUEST_DB_TYPES` in `sdcm/utils/minicloud/preflight.py`
 are the authority if they ever diverge from this table.
@@ -30,14 +31,17 @@ how much RAM it needs.
 ## The Guest Memory Budget
 
 
-Every guest costs `minicloud_lightweight_memory` whether it is a db node, a loader or a
-monitor. What a host can carry:
+Every db guest (zero-token, oracle and vector-store included) costs `minicloud_lightweight_memory`;
+a loader costs `minicloud_lightweight_memory_loader` and a monitor
+`minicloud_lightweight_memory_monitor`, 2GiB each by default. What a host can carry next to one
+loader and one monitor, with the gate's headroom of 2GiB + 1GiB per guest (each QEMU process
+costs more than its guest RAM):
 
-| Host free RAM | Guests at 4GiB | Guests at 3GiB | Realistic shape |
+| Host free RAM | db guests at 4GiB | db guests at 3GiB | Realistic shape |
 |---|---|---|---|
-| 16 GiB | 3 | 4 | 3 db + 1 loader at 3GiB, no monitor |
-| 32 GiB | 7 | 10 | 3 db + 1 loader + 1 monitor (the default shape) |
-| 64 GiB | 15 | 20 | 6 db + 2 loaders + 1 monitor, or a 3 to 6 grow test |
+| 16 GiB | 1 | 2 | too small for a 3-node cluster: 3 db at 3GiB + 1 loader + 1 monitor needs 20GiB |
+| 32 GiB | 4 | 6 | 3 db + 1 loader + 1 monitor (the default shape, 23GiB with headroom) |
+| 64 GiB | 11 | 14 | 6 db + 2 loaders + 1 monitor (41GiB), or a 3 to 6 grow test |
 
 Two adjustments the gate makes:
 
@@ -46,12 +50,13 @@ Two adjustments the gate makes:
   accounted for.
 - **`minicloud_container_memory`, when set, replaces host free memory as the budget** — the
   cgroup OOM killer enforces the cap, so measuring the host would pass a test the cap kills.
+  The 1 GiB per guest for QEMU still counts against the cap; the 2 GiB base headroom does not.
 
 `minicloud_skip_memory_check: true` disables the gate for a host you know can take it. The
 price is the exit-137 failure mode above if you were wrong.
 
-**The ~2 GiB headroom covers steady state, not a first run.** Measured on a 5-guest run whose
-formula said 22 GiB: the container peaked at **25.6 GiB**, with the `minicloud` process alone
+**The headroom covers steady state, not a first run.** Measured on a 5-guest run whose formula
+said 22 GiB (with the flat 2 GiB headroom the gate used then): the container peaked at **25.6 GiB**, with the `minicloud` process alone
 holding ~8 GiB RSS while it converted an uncached image. Each SCT run also starts its own
 `*-vector` log-shipper container. A first run against a version needs real slack above the
 formula; later runs against the cached image do not. (Steady state during the stress phase was
@@ -75,7 +80,7 @@ artifacts that read as findings. See
 | `n_db_nodes` | 3 | RF=3 keeps quorum with one node down; below that a nemesis or a rolling restart breaks the cluster |
 | `n_loaders` | 1 | No loader, no workload |
 | `n_monitor_nodes` | 1 when the test reads Prometheus | `test_rolling_upgrade` gates on `metric_has_data()`; `GrowClusterTest` reconfigures monitoring per added node |
-| `minicloud_lightweight_memory` | ~3 GiB | Scylla reserves ~1.7 GiB for the guest OS and needs 1 GiB per shard; below this it fails to boot with "memory per shard too low" |
+| `minicloud_lightweight_memory` | ~1.7 GiB + 1 GiB × `minicloud_lightweight_vcpus` (~3 GiB at 1 vCPU) | Scylla reserves ~1.7 GiB for the guest OS and needs 1 GiB per shard; below this it fails to boot with "memory per shard too low" |
 | `gce_n_local_ssd_disk_db` | 1 on GCE | Guests get qcow2-backed disks, no NVMe passthrough; the `gce_config.yaml` default of 4 cannot be served |
 | guest architecture | x86_64, **every role** | minicloud does not support arm64 guests. The loader is the trap: its catalog default is `arch: arm64` by construction, so a test-case pinning only the db role resolves `c7g.xlarge` (AWS) or `n4a-highcpu-4` (GCE). Pin each role to an x86_64 type; the image follows, because SCT derives the arch from the instance type |
 
@@ -89,8 +94,12 @@ it to a lab host rather than dropping below a floor.
 | Param | Default | Effect |
 |---|---|---|
 | `minicloud_lightweight` | `true` | Every guest gets the fixed vCPU/RAM below, **ignoring the instance type the test asked for** |
-| `minicloud_lightweight_memory` | `4GiB` | Per guest. Floor ~3 GiB: Scylla reserves ~1.7 GiB for the guest OS and needs 1 GiB per shard, below which it fails to boot with "memory per shard too low" |
-| `minicloud_lightweight_vcpus` | `1` | One Scylla shard per vCPU. Multiplies across every guest — raise only on a host with cores to spare |
+| `minicloud_lightweight_memory` | `4GiB` | Per db guest (zero-token, oracle and vector-store included). `auto`: the largest whole GiB from `minicloud_auto_memory_max` (6GiB) down to the per-shard floor (4GiB at 2 vCPUs) that fits the host with a 2GiB margin. Floor ~1.7 GiB + 1 GiB × `minicloud_lightweight_vcpus` (~3 GiB at 1 vCPU): Scylla reserves ~1.7 GiB for the guest OS and needs 1 GiB per shard, below which it fails to boot with "memory per shard too low" |
+| `minicloud_lightweight_vcpus` | `1` | Per db guest. One Scylla shard per vCPU. Multiplies across every db guest; raise only on a host with cores to spare. `auto`: from `minicloud_auto_vcpus_max` (2) down to 2, as the host threads allow |
+| `minicloud_lightweight_memory_loader` / `_monitor` | `2GiB` | Per loader / monitor, matched on the guest's `NodeType` tag. Empty means the db size. A minicloud image without tag-matched ceilings rejects these at start (`unknown instance type 'NodeType'`); set all four empty to run one. With `use_mgmt` on, the monitor gets the db size: Scylla Manager local Scylla does not start in 2GiB. `auto` (loader only): 2GiB to 4GiB from the memory the db guests leave |
+| `minicloud_lightweight_vcpus_loader` / `_monitor` | `1` | The same for vCPUs. A loader running full-size stress commands may want 2; vCPUs cost no host memory. `auto` (loader only): 2 to 4 from the host threads to spare, at most 1 per GiB of loader memory (a 2GiB loader OOM-killed c-s at 3-4 vCPUs) |
+| `minicloud_auto_memory_max` | `6GiB` | The largest db guest memory `auto` picks. Raise it for a job on big hosts; the default keeps hosts comparable and a laptop usable |
+| `minicloud_auto_vcpus_max` | `2` | The largest db guest vCPU count `auto` picks. More vCPUs need more memory (6GiB at 4 vCPUs) and more host threads |
 
 Because lightweight mode ignores instance types, `instance_type_db`, `instance_type_loader`
 and the `gce_instance_type_*` keys only have to **exist in the emulated catalog and pass SCT
@@ -147,7 +156,7 @@ It prints `arm64` or `x86_64`. Check every role the test-case pins, not just the
 | Param | Default | Effect |
 |---|---|---|
 | `minicloud_container_memory` | empty (no limit) | A docker `--memory` cap. Setting it also makes **the cap**, not host free memory, the budget the preflight gate measures against |
-| `minicloud_container_cpus` | empty | A docker `--cpus` cap |
+| `minicloud_container_cpus` | empty | A docker `--cpus` cap. `auto` sizing counts this many host threads |
 | `minicloud_skip_memory_check` | `false` | Disables the preflight gate. Price: an oversized run dies as a cgroup OOM kill (exit 137) that takes every guest with it |
 | `minicloud_state_dir` | `~/.cache/minicloud` | Image cache, per-instance disks, `minicloud.log`. Tens of GiB — never delete casually |
 | `minicloud_container_name` | `minicloud` | One container per host; the name is a host singleton |
@@ -155,9 +164,10 @@ It prints `arm64` or `x86_64`. Check every role the test-case pins, not just the
 | `minicloud_regions` | empty (all) | Narrows AWS region preparation (~2s each) at start-up |
 | `minicloud_docker_image` | empty | Overrides the renovate-managed default. **Selecting an image does not activate minicloud** |
 
-A reused container keeps the sizing it was started with — the docker caps are cgroup limits
-fixed at `docker run`. Changing `minicloud_lightweight_memory` and rerunning against a live
-container gets you the *previous* value; SCT detects the drift and reports it.
+Guest sizing and the docker caps are fixed at `docker run`, so a live container cannot change
+them. Rerunning with a different `minicloud_lightweight_memory`, `minicloud_lightweight_vcpus`,
+loader or monitor size, or docker cap makes SCT log the sizing gap and restart the container,
+which takes every guest in it down too.
 
 ---
 
@@ -184,6 +194,7 @@ Shrink these, never the shape around them:
 | `-partition-count`, `-clustering-row-count`, `-concurrency` | inside `scylla-bench` commands | tens instead of thousands |
 | `cassandra_stress_population_size` | config key | 50000 instead of the 1M default |
 | `cassandra_stress_threads` | config key | 10 instead of the 1000 default |
+| `keep_stress_alive_during_upgrade` | config key, on in `configurations/minicloud.yaml` | Relaunches a during-upgrade cassandra-stress or YCSB command that ends early, in 5-minute passes, until the last node is upgraded |
 
 `threads=1000` against a 1-vCPU guest does not produce more load — it produces client-side
 timeouts and a test that fails for a reason unrelated to the change under test.
@@ -233,17 +244,14 @@ and a second place to update when the emulator grows the missing feature:
 
 `enterprise_disable_kms`, `enable_kms_key_rotation`, `instance_provision`,
 `ip_ssh_connections`, `force_run_iotune`, `fallback_to_next_availability_zone`,
-`fallback_to_next_region`, `enable_kernel_panic_checker`, `use_placement_group`,
-`use_capacity_reservation`, `append_scylla_yaml: {developer_mode: true}`.
+`fallback_to_next_region`, `enable_kernel_panic_checker`, `scylla_d_overrides_files`.
 
-The last two matter most to anyone downscaling a performance test-case, which sets both.
-Neither placement groups nor capacity reservations exist in minicloud's EC2 surface, and the
-emulator fails closed rather than forwarding an action it does not implement. Both are checked
-by `validate_minicloud_params()`, so a run that misses the overlay is refused at startup
-instead of dying in provisioning.
-
-Note that `append_scylla_yaml` **merges** with the default dict rather than replacing it, so
-an overlay adding its own keys there does not lose `developer_mode`.
+Lists replace rather than merge, so `scylla_d_overrides_files` set in a shrink overlay or the
+test-case is lost to the one in `configurations/minicloud.yaml`. A run that needs its own
+`scylla.d` files sets the list in a layer after `configurations/minicloud.yaml` and also lists
+`configurations/minicloud/scylla.d/io.conf` and `io_properties.yaml`. On minicloud SCT treats any
+listed `io_properties.yaml` as the figure of the whole host and deploys each db guest its share of
+it, less `minicloud_io_properties_margin`, so a custom file there must hold the host's numbers.
 
 ---
 

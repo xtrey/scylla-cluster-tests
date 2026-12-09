@@ -22,35 +22,33 @@ import logging
 import os
 import random
 import string
+from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass, field
 from enum import Enum
 from functools import cached_property
 from itertools import chain
 from math import ceil
-from typing import TYPE_CHECKING
-from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
-from textwrap import dedent
 from pathlib import Path
+from textwrap import dedent
+from typing import TYPE_CHECKING
 
 import boto3
+import google.api_core.exceptions
+import oci
 import pytz
 from azure.core.exceptions import ResourceNotFoundError as AzureResourceNotFoundError
-from azure.mgmt.compute.models import GalleryImageVersion
-from azure.mgmt.compute.models import VirtualMachine
-from azure.mgmt.resource.resources.models import TagsPatchResource, TagsPatchOperation
-import google.api_core.exceptions
+from azure.mgmt.compute.models import GalleryImageVersion, VirtualMachine
+from azure.mgmt.resource.resources.models import Tags, TagsPatchOperation, TagsPatchResource
 from google.cloud import compute_v1
 from mypy_boto3_ec2 import EC2Client
 from mypy_boto3_ec2.service_resource import Instance
-import oci
-
 from oci.core.models import (
-    LaunchInstanceDetails,
-    CreateVnicDetails,
-    UpdateInstanceDetails,
     CreateImageDetails,
+    CreateVnicDetails,
+    LaunchInstanceDetails,
+    UpdateInstanceDetails,
 )
 
 try:
@@ -62,63 +60,64 @@ except ImportError:
         LaunchInstanceShapeConfig = None
 
 from sct_ssh import ssh_run_cmd
+from sdcm.cluster_docker import AIO_MAX_NR_RECOMMENDED_VALUE
 from sdcm.keystore import KeyStore, materialize_ssh_key
+from sdcm.node_exporter_setup import NodeExporterSetup
+from sdcm.provision.common.utils import apply_cve_2026_98432_mitigation
 from sdcm.provision.network_configuration import DEFAULT_AZURE_SUBNET_NAME, azure_ipv6_enabled
 from sdcm.provision.oci.constants import TAG_NAMESPACE
 from sdcm.provision.provisioner import InstanceDefinition, PricingModel, VmInstance, provisioner_factory
 from sdcm.remote import RemoteCmdRunnerBase, shell_script_cmd
+from sdcm.test_config import TestConfig
+from sdcm.utils.aws_region import AwsRegion
+from sdcm.utils.aws_utils import (
+    EC2NetworkConfiguration,
+    ec2_ami_get_root_device_name,
+    ec2_instance_wait_public_ip,
+    tags_as_ec2_tags,
+)
+from sdcm.utils.azure_region import AzureOsState, AzureRegion, region_name_to_location
+from sdcm.utils.azure_utils import AzureService, list_instances_azure
 from sdcm.utils.common import (
     aws_tags_to_dict,
+    convert_name_to_ami_if_needed,
     gce_meta_to_dict,
     list_instances_aws,
     list_instances_gce,
     str_to_bool,
-    convert_name_to_ami_if_needed,
 )
-from sdcm.utils.aws_utils import (
-    ec2_instance_wait_public_ip,
-    ec2_ami_get_root_device_name,
-    tags_as_ec2_tags,
-    EC2NetworkConfiguration,
-)
-from sdcm.utils.aws_region import AwsRegion
+from sdcm.utils.context_managers import environment
+from sdcm.utils.curl import curl_with_retry
 from sdcm.utils.gce_utils import (
     SUPPORTED_PROJECTS,
+    create_instance,
+    disk_from_image,
+    gce_public_addresses,
+    gce_set_labels,
     get_gce_compute_addresses_client,
     get_gce_compute_images_client,
     get_gce_compute_instances_client,
-    create_instance,
-    disk_from_image,
-    wait_for_extended_operation,
     random_zone,
-    gce_set_labels,
-    gce_public_addresses,
+    wait_for_extended_operation,
 )
-from sdcm.utils.azure_utils import AzureService, list_instances_azure
-from sdcm.utils.azure_region import AzureOsState, AzureRegion, region_name_to_location
 from sdcm.utils.oci_region import OciRegion
 from sdcm.utils.oci_utils import (
     OciService,
     build_hostname_label,
-    list_instances_oci,
     build_image_source_details,
-    oci_public_addresses,
-    wait_for_instance_state,
-    wait_for_image_state,
-    get_ubuntu_image_ocid,
+    copy_object_to_region,
     create_bucket_if_missing,
     export_image_to_object_storage,
-    copy_object_to_region,
+    get_ubuntu_image_ocid,
     import_image_from_object_storage,
+    list_instances_oci,
+    oci_public_addresses,
+    wait_for_image_state,
+    wait_for_instance_state,
 )
-from sdcm.utils.context_managers import environment
-from sdcm.utils.curl import curl_with_retry
-from sdcm.test_config import TestConfig
-from sdcm.node_exporter_setup import NodeExporterSetup
-from sdcm.cluster_docker import AIO_MAX_NR_RECOMMENDED_VALUE
 
 if TYPE_CHECKING:
-    from typing import Optional, Any, Type
+    from typing import Any, Optional, Type
 
     from mypy_boto3_ec2.literals import InstanceTypeType
 
@@ -129,6 +128,12 @@ if TYPE_CHECKING:
 LAUNCH_TIME_FORMAT = "%B %d, %Y, %H:%M:%S"
 
 LOGGER = logging.getLogger(__name__)
+
+# Jenkins builders serve one build each, so this is the longest a build may run before cleanup
+# terminates a builder Jenkins lost track of. Longer tests raise it with the builder_keep parameter.
+# Changing builder launch settings means a new builder VERSION, so branches opt in through
+# getJenkinsLabels and the old clouds keep serving the rest.
+BUILDER_KEEP_HOURS = "168"
 
 
 class ImageType(Enum):
@@ -184,7 +189,7 @@ class SctRunnerInfo:
 class SctRunner(ABC):
     """Provision and configure the SCT runner."""
 
-    VERSION = "1.19"  # Version of the Image
+    VERSION = "1.21"  # Version of the Image
     NODE_TYPE = "sct-runner"
     RUNNER_NAME = "SCT-Runner"
     LOGIN_USER = "ubuntu"
@@ -313,6 +318,7 @@ class SctRunner(ABC):
         """)
         sync_script_b64 = base64.b64encode(_sync_script.encode()).decode()
         unit_file_b64 = base64.b64encode(_unit_file.encode()).decode()
+        cve_mitigation_b64 = base64.b64encode(apply_cve_2026_98432_mitigation().encode()).decode()
 
         docker_gpg_curl = curl_with_retry(
             "https://download.docker.com/linux/ubuntu/gpg",
@@ -385,6 +391,9 @@ class SctRunner(ABC):
 
             # disable unattended-upgrades
             sudo systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service
+
+            # CVE-2026-98432 / RHSB-2026-016: drop IPv4 TCP with IP options, runners and builders (SCT-1425)
+            printf %s {cve_mitigation_b64} | base64 -d | bash
 
             # Install Docker.
             apt-get -qq install --no-install-recommends \
@@ -1151,7 +1160,8 @@ class GceSctRunner(SctRunner):
         return instance
 
     def _stop_image_builder_instance(self, instance: Any) -> None:
-        self.instances_client.stop(instance=instance.name, project=self.project_name, zone=self.zone)
+        operation = self.instances_client.stop(instance=instance.name, project=self.project_name, zone=self.zone)
+        wait_for_extended_operation(operation, "Wait for the image builder instance to stop")
 
     def _terminate_image_builder_instance(self, instance: Any) -> None:
         self.instances_client.delete(instance=instance.name, project=self.project_name, zone=self.zone)
@@ -1254,9 +1264,9 @@ class AzureSctRunner(SctRunner):
 
     def __init__(self, region_name: str, availability_zone: str, params: SCTConfiguration):
         super().__init__(region_name=region_name, availability_zone=availability_zone, params=params)
-        self.azure_region = AzureRegion(region_name=region_name)
-        self.azure_region_source = AzureRegion(region_name=self.SOURCE_IMAGE_REGION)
-        self.azure_service = self.azure_region.azure_service
+        self.azure_service = AzureService.real_cloud()
+        self.azure_region = AzureRegion(region_name=region_name, azure_service=self.azure_service)
+        self.azure_region_source = AzureRegion(region_name=self.SOURCE_IMAGE_REGION, azure_service=self.azure_service)
         self._instance = None
 
     def region_az(self, region_name: str, availability_zone: str) -> str:
@@ -1333,6 +1343,7 @@ class AzureSctRunner(SctRunner):
                 region=self.azure_region.location,
                 availability_zone=self.availability_zone,
                 azure_network_interfaces=self._network_interfaces(),
+                azure_service=self.azure_service,
             )
             vm_params = InstanceDefinition(
                 name=instance_name,
@@ -1408,9 +1419,11 @@ class AzureSctRunner(SctRunner):
 
     @classmethod
     def list_sct_runners(cls, verbose: bool = True) -> list[SctRunnerInfo]:
-        azure_service = AzureService()
+        azure_service = AzureService.real_cloud()
         sct_runners = []
-        for instance in list_instances_azure(tags_dict={"NodeType": cls.NODE_TYPE}, verbose=verbose):
+        for instance in list_instances_azure(
+            tags_dict={"NodeType": cls.NODE_TYPE}, verbose=verbose, azure_service=azure_service
+        ):
             if launch_time := instance.tags.get("launch_time") or None:
                 try:
                     launch_time = datetime_from_formatted(date_string=launch_time)
@@ -1445,14 +1458,7 @@ class AzureSctRunner(SctRunner):
         instance: VirtualMachine = sct_runner_info.instance
 
         tags_to_create = {str(k): str(v) for k, v in tags.items()}
-        params = TagsPatchResource.from_dict(
-            {
-                "operation": TagsPatchOperation.MERGE.value,
-                "properties": {
-                    "tags": tags_to_create,
-                },
-            }
-        )
+        params = TagsPatchResource(operation=TagsPatchOperation.MERGE, properties=Tags(tags=tags_to_create))
         LOGGER.info("Setting SCT runner labels to: %s", tags_to_create)
         resource_mgmt_client.tags.begin_update_at_scope(scope=instance.id, parameters=params)
         LOGGER.info("SCT runner tags set to: %s", tags_to_create)
@@ -2079,14 +2085,21 @@ def _real_cloud_api():
     Applied to the whole operation rather than the lookup alone, because not every provider
     reuses the client the lookup built: GceSctRunner.set_tags() calls
     get_gce_compute_instances_client() itself, so a scope that ended with enumeration would
-    leave GCE tagging - and therefore the same 48h retention - pointed at the emulator. AWS and
-    Azure reuse SctRunnerInfo.cloud_service_instance, which is constructed inside the scope.
+    leave GCE tagging - and therefore the same 48h retention - pointed at the emulator. AWS
+    reuses SctRunnerInfo.cloud_service_instance, which is constructed inside the scope.
 
     Used as a decorator on the entry points; everything else in the process keeps talking to
     the emulator. contextlib's ContextDecorator recreates the manager per call, so nesting
     (clean_sct_runners -> list_sct_runners) is safe.
+
+    Azure runner code does not rely on this scope: AzureService is a singleton that may already
+    hold minicloud clients, so AzureSctRunner uses AzureService.real_cloud() explicitly.
     """
-    saved = {var: os.environ.pop(var) for var in ("AWS_ENDPOINT_URL", "GCE_ENDPOINT_URL") if var in os.environ}
+    saved = {
+        var: os.environ.pop(var)
+        for var in ("AWS_ENDPOINT_URL", "GCE_ENDPOINT_URL", "AZURE_ENDPOINT_URL")
+        if var in os.environ
+    }
     try:
         yield
     finally:
@@ -2162,10 +2175,16 @@ def update_sct_runner_tags(backend: str = None, test_runner_ip: str = None, test
 
     runner_to_update = None
 
-    if test_runner_ip:
-        runner_to_update = list_sct_runners(backend=backend, test_runner_ip=test_runner_ip)
-    elif test_id:
-        runner_to_update = list_sct_runners(backend=backend, test_id=test_id, verbose=False)
+    try:
+        if test_runner_ip:
+            runner_to_update = list_sct_runners(backend=backend, test_runner_ip=test_runner_ip)
+        elif test_id:
+            runner_to_update = list_sct_runners(backend=backend, test_id=test_id, verbose=False)
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning(
+            "Could not look up the SCT runner (IP: %s, test_id: %s) to update tags: %s", test_runner_ip, test_id, exc
+        )
+        return
 
     if not runner_to_update:
         LOGGER.warning(

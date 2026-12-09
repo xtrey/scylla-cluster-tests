@@ -11,19 +11,17 @@
 #
 # Copyright (c) 2016 ScyllaDB
 
-"""
-Wait functions appropriate for tests that have high timing variance.
-"""
+"""Wait functions appropriate for tests that have high timing variance."""
 
-import time
 import logging
+import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from typing import TypeVar, cast
-from collections.abc import Callable
 
 import tenacity
 
-from sdcm.exceptions import WaitForTimeoutError, ExitByEventError
+from sdcm.exceptions import ExitByEventError, WaitForTimeoutError
 
 LOGGER = logging.getLogger("sdcm.wait")
 
@@ -143,6 +141,15 @@ def exponential_retry(
     )
 
     return cast(R, retry(func))
+
+
+def exponential_backoff_delay(attempt: int, max_delay: float) -> float:
+    """Seconds to wait after failed attempt number `attempt` (1-based): 1, 2, 4, 8, ..., capped at `max_delay`.
+
+    For hand-written retry loops that decide to retry from a result rather than an exception,
+    where `exponential_retry` doesn't fit.
+    """
+    return min(2 ** (attempt - 1), max_delay)
 
 
 @contextmanager

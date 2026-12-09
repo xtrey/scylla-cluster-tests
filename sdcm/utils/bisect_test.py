@@ -12,15 +12,15 @@
 # Copyright (c) 2024 ScyllaDB
 
 from datetime import datetime
-from logging import getLogger
 from functools import wraps
+from logging import getLogger
 
 import boto3
 import requests
-from sdcm.utils.parallel_object import ParallelObject
-from sdcm.sct_events.system import TestFrameworkEvent
-from sdcm.sct_events import Severity
 
+from sdcm.sct_events import Severity
+from sdcm.sct_events.system import TestFrameworkEvent
+from sdcm.utils.parallel_object import ParallelObject
 
 logger = getLogger(__name__)
 
@@ -50,7 +50,7 @@ def get_repo_urls(start_date: datetime, end_date: datetime, is_enterprise: bool 
 
 def bisect_test(test_func):
     """
-    decorator for bisecting tests.
+    Decorator for bisecting tests.
 
     Wrap a test function with this decorator and supply `bisect_start_date` and `bisect_end_date` to sct_config class to bisect it.
     Before bisecting, test function will be called once with the initial binaries and must set the reference value

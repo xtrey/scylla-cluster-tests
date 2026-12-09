@@ -15,14 +15,15 @@
 
 This module is a leaf on purpose. Several of these values are pydantic field defaults
 (`JobConfig.wait_timeout`, `MatrixConfig.version_resolution`), so keeping them here is what
-stops `models` from having to import the wait and resolution layers that import it back."""
+stops `models` from having to import the wait and resolution layers that import it back.
+"""
 
 from typing import Literal
 
+VALID_BACKENDS = {"aws", "gce", "azure", "docker", "oci", "xcloud"}
 
-VALID_BACKENDS = {"aws", "gce", "azure", "docker", "oci"}
-
-# Backends whose Scylla build is published as an image SCT looks up by version
+# Backends whose Scylla build is published as an image SCT looks up by version.
+# Scylla Cloud (xcloud) installs Scylla itself, so its jobs get scylla_version as requested.
 VALID_IMAGE_BACKENDS = {"aws", "gce", "azure", "oci"}
 
 DEFAULT_ARCH = "x86_64"

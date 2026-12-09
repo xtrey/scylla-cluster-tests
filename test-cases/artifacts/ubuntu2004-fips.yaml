@@ -14,7 +14,7 @@ test_metadata:
     - NoOpMonkey
   features:
     - tls-ssl
-  team_ownership: core-test-infra
+  team_ownership: scylladb/testing-infrastructure
 
 ami_id_db_scylla: 'resolve:ssm:/aws/service/marketplace/prod-k6fgbnayirmrc/latest' # Ubuntu Pro FIPS 20.04 LTS amd64
 assert_linux_distro_features: ['fips']
@@ -27,6 +27,7 @@ sizing_db:
   arch: x86_64
 instance_provision: "spot"
 instance_provision_fallback_on_demand: true
+spot_termination_retry: ["spot", "on_demand"]
 n_db_nodes: 1
 n_loaders: 0
 n_monitor_nodes: 0

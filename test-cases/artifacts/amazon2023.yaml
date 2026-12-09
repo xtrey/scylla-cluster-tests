@@ -12,7 +12,7 @@ test_metadata:
   stress_tools: []
   nemesis_labels:
     - NoOpMonkey
-  team_ownership: core-test-infra
+  team_ownership: scylladb/testing-infrastructure
 
 ami_db_scylla_user: 'ec2-user'
 ami_id_db_scylla: 'resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-x86_64'
@@ -25,6 +25,7 @@ sizing_db:
   arch: x86_64
 instance_provision: "spot"
 instance_provision_fallback_on_demand: true
+spot_termination_retry: ["spot", "on_demand"]
 logs_transport: 'ssh'
 n_db_nodes: 1
 n_loaders: 0

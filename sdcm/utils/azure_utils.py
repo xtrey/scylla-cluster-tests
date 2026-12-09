@@ -14,32 +14,41 @@
 from __future__ import annotations
 
 import logging
-import time
+import os
 import random
-from typing import NamedTuple, TYPE_CHECKING
+import time
 from functools import cached_property, lru_cache
 from itertools import chain
+from typing import TYPE_CHECKING, NamedTuple
 
+from azure.core.credentials import AzureNamedKeyCredential
+from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 from azure.identity import ClientSecretCredential
 from azure.keyvault.keys import KeyClient
-from azure.core.exceptions import ResourceNotFoundError
 from azure.mgmt.compute import ComputeManagementClient
 from azure.mgmt.compute.models import VirtualMachine
-from azure.mgmt.network import NetworkManagementClient
-from azure.mgmt.resource import ResourceManagementClient
-from azure.storage.blob import BlobServiceClient
-from azure.core.credentials import AzureNamedKeyCredential
 from azure.mgmt.keyvault import KeyVaultManagementClient
-from azure.mgmt.subscription import SubscriptionClient
+from azure.mgmt.network import NetworkManagementClient
+from azure.mgmt.resource.resources import ResourceManagementClient
 from azure.mgmt.resourcegraph import ResourceGraphClient
-from azure.mgmt.resourcegraph.models import QueryRequestOptions, QueryRequest
-from azure.core.exceptions import HttpResponseError
+from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
+from azure.mgmt.subscription import SubscriptionClient
+from azure.storage.blob import BlobServiceClient
 
 from sdcm.keystore import KeyStore
 from sdcm.utils.metaclasses import Singleton
+from sdcm.utils.minicloud.endpoint import (
+    AZURE_BACKENDS,
+    MINICLOUD_AZURE_CLIENT_ID,
+    MINICLOUD_AZURE_CLIENT_SECRET,
+    MINICLOUD_AZURE_SUBSCRIPTION,
+    MINICLOUD_AZURE_TENANT,
+    MinicloudActivationError,
+    get_minicloud_azure_endpoint,
+)
 
 if TYPE_CHECKING:
-    from typing import Optional, Callable, Iterator
+    from typing import Callable, Iterator, Optional
 
     from azure.core.credentials import TokenCredential
     from azure.mgmt.resource.resources.models import Resource
@@ -71,6 +80,18 @@ class VirtualMachineIPs(NamedTuple):
 
 
 class AzureService(metaclass=Singleton):
+    _real_cloud: bool = False
+    _real_cloud_instance: "AzureService | None" = None
+
+    @classmethod
+    def real_cloud(cls) -> "AzureService":
+        """Return a cached instance that always uses real Azure, even when minicloud is set."""
+        if cls._real_cloud_instance is None:
+            instance = object.__new__(cls)
+            instance._real_cloud = True
+            cls._real_cloud_instance = instance
+        return cls._real_cloud_instance
+
     @cached_property
     def azure_credentials(self) -> dict[str, str]:
         return KeyStore().get_azure_credentials()
@@ -84,7 +105,33 @@ class AzureService(metaclass=Singleton):
         return f"https://{self.blob_credentials['account']}.blob.core.windows.net/"
 
     @cached_property
+    def minicloud_endpoint(self) -> str | None:
+        """The minicloud endpoint for ARM clients, or None for real Azure.
+
+        Raises if minicloud is active but AZURE_ENDPOINT_URL is not set yet, so no client
+        reaches real Azure by mistake. The raise is not cached. Always None for real_cloud().
+        """
+        if self._real_cloud:
+            return None
+        if endpoint := get_minicloud_azure_endpoint():
+            return endpoint
+
+        if os.environ.get("SCT_MINICLOUD_ENDPOINT_URL") and os.environ.get("SCT_CLUSTER_BACKEND") in AZURE_BACKENDS:
+            raise MinicloudActivationError(
+                "minicloud is active for the azure backend but AZURE_ENDPOINT_URL is not exported: refusing to build "
+                "a real Azure client (start-minicloud or ensure_minicloud_ready must run first)"
+            )
+        return None
+
+    def _arm_client_kwargs(self) -> dict:
+        if endpoint := self.minicloud_endpoint:
+            return {"base_url": endpoint, "credential_scopes": [f"{endpoint}/.default"]}
+        return {}
+
+    @cached_property
     def subscription_id(self) -> str:
+        if self.minicloud_endpoint:
+            return MINICLOUD_AZURE_SUBSCRIPTION
         return self.azure_credentials["subscription_id"]
 
     @cached_property
@@ -94,10 +141,20 @@ class AzureService(metaclass=Singleton):
         tenants = list(self.subscription.tenants.list())
         if tenants:
             return tenants[0].tenant_id
+        if self.minicloud_endpoint:
+            return MINICLOUD_AZURE_TENANT
         return self.azure_credentials["tenant_id"]
 
     @cached_property
     def credential(self) -> TokenCredential:
+        if endpoint := self.minicloud_endpoint:
+            return ClientSecretCredential(
+                tenant_id=MINICLOUD_AZURE_TENANT,
+                client_id=MINICLOUD_AZURE_CLIENT_ID,
+                client_secret=MINICLOUD_AZURE_CLIENT_SECRET,
+                authority=endpoint,
+                disable_instance_discovery=True,
+            )
         return ClientSecretCredential(
             tenant_id=self.azure_credentials["tenant_id"],
             client_id=self.azure_credentials["client_id"],
@@ -106,15 +163,21 @@ class AzureService(metaclass=Singleton):
 
     @cached_property
     def compute(self) -> ComputeManagementClient:
-        return ComputeManagementClient(credential=self.credential, subscription_id=self.subscription_id)
+        return ComputeManagementClient(
+            credential=self.credential, subscription_id=self.subscription_id, **self._arm_client_kwargs()
+        )
 
     @cached_property
     def network(self) -> NetworkManagementClient:
-        return NetworkManagementClient(credential=self.credential, subscription_id=self.subscription_id)
+        return NetworkManagementClient(
+            credential=self.credential, subscription_id=self.subscription_id, **self._arm_client_kwargs()
+        )
 
     @cached_property
     def resource(self) -> ResourceManagementClient:
-        return ResourceManagementClient(credential=self.credential, subscription_id=self.subscription_id)
+        return ResourceManagementClient(
+            credential=self.credential, subscription_id=self.subscription_id, **self._arm_client_kwargs()
+        )
 
     @cached_property
     def blob(self) -> BlobServiceClient:
@@ -125,11 +188,11 @@ class AzureService(metaclass=Singleton):
 
     @cached_property
     def subscription(self) -> SubscriptionClient:
-        return SubscriptionClient(credential=self.credential)
+        return SubscriptionClient(credential=self.credential, **self._arm_client_kwargs())
 
     @cached_property
     def resource_graph(self) -> ResourceGraphClient:
-        return ResourceGraphClient(credential=self.credential)
+        return ResourceGraphClient(credential=self.credential, **self._arm_client_kwargs())
 
     @cached_property
     def all_regions(self) -> list[str]:
@@ -142,30 +205,27 @@ class AzureService(metaclass=Singleton):
 
     @cached_property
     def keyvault(self) -> KeyVaultManagementClient:
-        return KeyVaultManagementClient(credential=self.credential, subscription_id=self.subscription_id)
+        return KeyVaultManagementClient(
+            credential=self.credential, subscription_id=self.subscription_id, **self._arm_client_kwargs()
+        )
+
+    def _key_client(self, vault_uri: str) -> KeyClient:
+        return KeyClient(
+            vault_url=vault_uri, credential=self.credential, verify_challenge_resource=self.minicloud_endpoint is None
+        )
 
     def create_vault_key(self, vault_uri: str, key_name: str, key_size: int = 2048) -> str:
-        key_client = KeyClient(vault_url=vault_uri, credential=self.credential)
-        key = key_client.create_rsa_key(name=key_name, size=key_size)
+        key = self._key_client(vault_uri).create_rsa_key(name=key_name, size=key_size)
         return key.id
 
     def get_vault_key(self, vault_uri: str, key_name: str):
         try:
-            key_client = KeyClient(vault_url=vault_uri, credential=self.credential)
-            key = key_client.get_key(name=key_name)
-            return key
+            return self._key_client(vault_uri).get_key(name=key_name)
         except ResourceNotFoundError:
             return None
 
-    def rotate_vault_key(self, key_uri: str) -> str:
-        # Extract vault URI and key name from full key URI
-        # Format: https://vault-name.vault.azure.net/scylla-key-N
-        vault_uri = key_uri.split("scylla-key-", maxsplit=1)[0]
-        key_name = key_uri.rsplit("/", maxsplit=1)[-1]
-
-        key_client = KeyClient(vault_url=vault_uri, credential=self.credential)
-        rotated_key = key_client.rotate_key(name=key_name)
-        return rotated_key.id
+    def rotate_vault_key(self, vault_uri: str, key_name: str) -> str:
+        return self._key_client(vault_uri).rotate_key(name=key_name).id
 
     def _get_ip_configuration_dicts(self, network_interface_id: str) -> list[dict]:
         """Every ipConfiguration of a NIC.
@@ -290,7 +350,10 @@ class AzureService(metaclass=Singleton):
 
 
 def list_instances_azure(
-    tags_dict: Optional[dict[str, str]] = None, running: bool = False, verbose: bool = False
+    tags_dict: Optional[dict[str, str]] = None,
+    running: bool = False,
+    verbose: bool = False,
+    azure_service: AzureService | None = None,
 ) -> list[VirtualMachine]:
     query_bits = [
         "Resources",
@@ -306,7 +369,7 @@ def list_instances_azure(
 
     if verbose:
         LOGGER.info("Going to list Azure instances")
-    azure_service = AzureService()
+    azure_service = azure_service or AzureService()
     res = azure_service.resource_graph_query(query=" | ".join(query_bits))
     get_virtual_machine = azure_service.compute.virtual_machines.get
     instances = []
@@ -347,9 +410,7 @@ def max_network_interfaces(instance_type: str, location: str, azure_service: Azu
 
 
 def azure_check_instance_type_available(instance_type: str, location: str) -> bool:
-    """
-    Check if instance type is available in the given location.
-    """
+    """Check if instance type is available in the given location."""
     azure_service = AzureService()
     return any(
         instance_type in size.name for size in azure_service.compute.virtual_machine_sizes.list(location=location)

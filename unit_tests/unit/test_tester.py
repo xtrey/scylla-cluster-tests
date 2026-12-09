@@ -26,6 +26,7 @@ from sdcm.sct_events import Severity
 from sdcm.sct_events.base import SctEvent
 from sdcm.sct_events.health import ClusterHealthValidatorEvent
 from sdcm.sct_events.system import TestFrameworkEvent
+from sdcm.stress.latte_thread import LatteStressThread
 from sdcm.test_config import TestConfig
 from sdcm.tester import ClusterTester, silence
 from sdcm.utils.common import get_post_behavior_actions
@@ -596,6 +597,160 @@ def test_save_schema_skips_the_s3_upload_without_ssh_access(tmp_path, node_attrs
     assert (tmp_path / "schema.log").exists()
 
 
+def _perf_collector_tester(tmp_path, name, node_attrs=None):
+    """A tester with a single-node db_cluster whose run_func_parallel really runs the func."""
+    tester = ClusterTesterForTests()
+    tester._init_logging(tmp_path / name)
+    tester.logdir = str(tmp_path)
+
+    mock_node = MagicMock()
+    mock_node.name = "perf-collector-node-1"
+    mock_node.is_kubernetes.return_value = False
+    mock_node.is_docker.return_value = False
+    mock_node.spot_reclaimed = False
+    mock_node.is_service_exists.return_value = True
+    mock_node.configure_mock(**(node_attrs or {}))
+
+    tester.db_cluster = MagicMock()
+    tester.db_cluster.nodes = [mock_node]
+    tester.db_cluster.run_func_parallel.side_effect = lambda func, node_list=None: [
+        func(node) for node in (node_list or tester.db_cluster.nodes)
+    ]
+    return tester, mock_node
+
+
+def test_stop_perf_collector_no_db_cluster(tmp_path):
+    """The teardown of a test that failed before the cluster came up must not raise."""
+    tester = ClusterTesterForTests()
+    tester._init_logging(tmp_path / "test_perf_collector_no_cluster")
+    tester.db_cluster = None
+    tester.logdir = str(tmp_path)
+
+    tester.stop_perf_collector()
+
+
+def test_stop_perf_collector_stops_the_service(tmp_path):
+    tester, mock_node = _perf_collector_tester(tmp_path, "test_perf_collector_stop")
+
+    tester.stop_perf_collector()
+
+    mock_node.stop_service.assert_called_once_with(service_name="scylla-perf-collector", ignore_status=True)
+
+
+def test_stop_perf_collector_skips_node_without_the_service(tmp_path):
+    """Older Scylla versions ship no perf-collector unit, which is not an error."""
+    tester, mock_node = _perf_collector_tester(
+        tmp_path, "test_perf_collector_missing", {"is_service_exists.return_value": False}
+    )
+
+    tester.stop_perf_collector()
+
+    mock_node.stop_service.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "node_attrs",
+    (
+        pytest.param({"is_kubernetes.return_value": True}, id="k8s-node"),
+        pytest.param({"is_docker.return_value": True}, id="docker-node"),
+        pytest.param({"ssh_login_info": None}, id="xcloud-node"),
+    ),
+)
+def test_stop_perf_collector_skips_nodes_without_systemd(tmp_path, node_attrs):
+    tester, mock_node = _perf_collector_tester(tmp_path, "test_perf_collector_no_systemd", node_attrs)
+
+    tester.stop_perf_collector()
+
+    mock_node.is_service_exists.assert_not_called()
+    mock_node.stop_service.assert_not_called()
+
+
+def test_stop_perf_collector_tolerates_an_unreachable_node(tmp_path):
+    """An unreachable node must not raise out of teardown, nor skip the remaining nodes."""
+    tester, unreachable_node = _perf_collector_tester(
+        tmp_path, "test_perf_collector_unreachable", {"is_service_exists.side_effect": Exception("connection refused")}
+    )
+    healthy_node = MagicMock()
+    healthy_node.name = "perf-collector-node-2"
+    healthy_node.is_kubernetes.return_value = False
+    healthy_node.is_docker.return_value = False
+    healthy_node.spot_reclaimed = False
+    healthy_node.is_service_exists.return_value = True
+    tester.db_cluster.nodes = [unreachable_node, healthy_node]
+
+    tester.stop_perf_collector()
+
+    unreachable_node.stop_service.assert_not_called()
+    healthy_node.stop_service.assert_called_once_with(service_name="scylla-perf-collector", ignore_status=True)
+
+
+def test_start_perf_collector_starts_the_service(tmp_path):
+    tester, mock_node = _perf_collector_tester(tmp_path, "test_perf_collector_start")
+
+    tester.start_perf_collector()
+
+    mock_node.start_service.assert_called_once_with(service_name="scylla-perf-collector", ignore_status=True)
+    mock_node.stop_service.assert_not_called()
+
+
+def test_start_perf_collector_tolerates_an_unreachable_node(tmp_path):
+    tester, mock_node = _perf_collector_tester(
+        tmp_path,
+        "test_perf_collector_start_unreachable",
+        {"start_service.side_effect": Exception("connection refused")},
+    )
+
+    tester.start_perf_collector()
+
+    mock_node.start_service.assert_called_once()
+
+
+def test_teardown_stops_perf_collector_after_the_nemesis(tmp_path):
+    """A nemesis restarting scylla-server can bring the collector back, so the order matters."""
+    tester, _ = _perf_collector_tester(tmp_path, "test_teardown_perf_collector")
+    tester.monitors = MagicMock()
+    tester.kafka_cluster = None
+    tester.params = FakeSCTConfiguration()
+    tester.start_time = time.time()
+
+    calls = []
+    tester.stop_nemesis = MagicMock(side_effect=lambda *_, **__: calls.append("stop_nemesis"))
+    tester.stop_perf_collector = MagicMock(side_effect=lambda *_, **__: calls.append("stop_perf_collector"))
+    tester.start_perf_collector = MagicMock()
+
+    with make_fake_events():
+        tester.events_processes_registry = SctEvent._events_processes_registry
+        tester.tearDown()
+
+    assert calls == ["stop_nemesis", "stop_perf_collector"]
+
+
+@pytest.mark.parametrize("cluster_kept", (pytest.param(True, id="kept"), pytest.param(False, id="destroyed")))
+def test_teardown_restarts_perf_collector_only_on_a_kept_cluster(tmp_path, cluster_kept):
+    """After log collection the collector is started again, but only where the nodes live on."""
+    tester, mock_node = _perf_collector_tester(tmp_path, "test_teardown_perf_collector_kept")
+    tester.monitors = MagicMock()
+    tester.kafka_cluster = None
+    tester.params = FakeSCTConfiguration()
+    tester.start_time = time.time()
+    tester.stop_nemesis = MagicMock()
+
+    def clean_resources():
+        # the collector must not be started again before the logs are collected
+        mock_node.start_service.assert_not_called()
+        if not cluster_kept:
+            tester.db_cluster = None
+
+    tester.clean_resources = clean_resources
+
+    with make_fake_events():
+        tester.events_processes_registry = SctEvent._events_processes_registry
+        tester.tearDown()
+
+    mock_node.stop_service.assert_called_once()
+    assert mock_node.start_service.called == cluster_kept
+
+
 class TestEmrCleanResources:
     """Tests for EMR cluster conditional cleanup in clean_resources."""
 
@@ -859,3 +1014,213 @@ def test_gather_failure_statistics_scylla_doctor_stuck_node_does_not_block_teard
         for record in caplog.records
         if record.levelno == logging.WARNING and "stuck-node" in record.getMessage()
     ], "the node whose scylla-doctor never finished was not reported"
+
+
+# run_latte_thread: per-invocation options reach the thread
+
+
+def _fake_latte_tester():
+    """The 'ClusterTester' attributes 'run_latte_thread' reads, and nothing else."""
+    return types.SimpleNamespace(
+        loaders="loader-set",
+        db_cluster=types.SimpleNamespace(nodes=["node-1"]),
+        _stress_duration=None,
+        params={"stop_test_on_stress_failure": True},
+        get_duration=lambda duration: 60 * duration,
+    )
+
+
+def test_run_latte_thread_forwards_the_files_to_stage():
+    """A caller with per-invocation data -- a dataset shard -- reaches the thread through here, so
+    it does not have to reimplement this helper's timeout resolution and loader fan-out.
+    """
+    files = [("/local/documents_000.tsv", "/tmp/fts/ds/documents_000.tsv")]
+    with (
+        patch.object(LatteStressThread, "__init__", return_value=None) as mock_init,
+        patch.object(LatteStressThread, "run", return_value="thread-pool") as mock_run,
+    ):
+        result = ClusterTester.run_latte_thread(
+            _fake_latte_tester(),
+            stress_cmd="latte run -f load data_dir/latte/x.rn",
+            duration=10,
+            extra_files_to_stage=files,
+        )
+
+    assert result == "thread-pool"
+    assert mock_run.call_count == 1
+    assert mock_init.call_args.kwargs["extra_files_to_stage"] == files
+    # the resolved timeout is the reason to go through the helper instead of constructing directly
+    assert mock_init.call_args.kwargs["timeout"] == 600
+
+
+def test_run_latte_thread_stages_nothing_by_default():
+    with (
+        patch.object(LatteStressThread, "__init__", return_value=None) as mock_init,
+        patch.object(LatteStressThread, "run", return_value="thread-pool") as mock_run,
+    ):
+        result = ClusterTester.run_latte_thread(
+            _fake_latte_tester(), stress_cmd="latte run -f search data_dir/latte/x.rn", duration=10
+        )
+
+    assert result == "thread-pool"
+    assert mock_run.call_count == 1
+    assert mock_init.call_args.kwargs["extra_files_to_stage"] is None
+    assert mock_init.call_args.kwargs["timeout"] == 600
+
+
+# --- Tests for ClusterTester.reliable_replication_factor RF-by-racks bounding ---
+
+
+def _rf_tester(n_db_nodes, racks_count, append_scylla_yaml=None, tablets_enabled=True):
+    tester = MagicMock(spec=ClusterTester)
+    tester.params = {"n_db_nodes": n_db_nodes, "append_scylla_yaml": append_scylla_yaml}
+    tester.db_cluster = MagicMock()
+    tester.db_cluster.nodes = [MagicMock()]
+    tester.db_cluster.racks_count = racks_count
+    with patch("sdcm.tester.is_tablets_feature_enabled", return_value=tablets_enabled):
+        return ClusterTester.reliable_replication_factor.fget(tester)
+
+
+RF_RACK_VALID = {"rf_rack_valid_keyspaces": True}
+ENFORCE_RACK_LIST = {"enforce_rack_list": True}
+
+
+@pytest.mark.parametrize(
+    "tablets_enabled, append_scylla_yaml, n_db_nodes, racks_count, expected_rf",
+    [
+        pytest.param(True, RF_RACK_VALID, [3], 1, 1, id="tablets-rfrack-one-rack-sct-717"),
+        pytest.param(True, RF_RACK_VALID, [6], 1, 1, id="tablets-rfrack-one-rack-bites"),
+        pytest.param(True, ENFORCE_RACK_LIST, [3], 1, 1, id="tablets-enforce-rack-list-one-rack"),
+        pytest.param(True, RF_RACK_VALID, [6], 3, 3, id="tablets-rfrack-multi-rack-unaffected"),
+        pytest.param(True, RF_RACK_VALID, [6], 4, 3, id="tablets-rfrack-cap-at-3-still-wins"),
+        pytest.param(True, {"rf_rack_valid_keyspaces": False}, [6], 1, 3, id="tablets-rfrack-disabled-no-change"),
+        pytest.param(False, RF_RACK_VALID, [6], 1, 3, id="no-tablets-rfrack-enabled-no-change"),
+        pytest.param(False, RF_RACK_VALID, [2, 3], 1, 2, id="no-tablets-path-untouched"),
+        pytest.param(True, RF_RACK_VALID, [1], 0, 1, id="never-degenerates-to-zero"),
+        pytest.param(True, None, [6], 1, 3, id="tablets-no-append-scylla-yaml-no-change"),
+    ],
+)
+def test_reliable_replication_factor(tablets_enabled, append_scylla_yaml, n_db_nodes, racks_count, expected_rf):
+    rf = _rf_tester(
+        n_db_nodes=n_db_nodes,
+        racks_count=racks_count,
+        append_scylla_yaml=append_scylla_yaml,
+        tablets_enabled=tablets_enabled,
+    )
+    assert rf == expected_rf
+
+
+# run_latte_thread: an explicit 'duration' overrides the time-based '--duration' of the latte command
+
+
+@pytest.mark.parametrize(
+    "stress_cmd, expected_cmd",
+    [
+        pytest.param(
+            "latte run -f write --duration=240m data_dir/latte/x.rn",
+            "latte run -f write --duration 60m data_dir/latte/x.rn",
+            id="long-option",
+        ),
+        pytest.param(
+            "latte run -f write -d 240m data_dir/latte/x.rn",
+            "latte run -f write --duration 60m data_dir/latte/x.rn",
+            id="short-option",
+        ),
+        pytest.param(
+            "latte run -f write data_dir/latte/x.rn --duration=240m",
+            "latte run -f write data_dir/latte/x.rn --duration 60m",
+            id="duration-last",
+        ),
+        pytest.param(
+            "latte run -f write --duration=1h30m data_dir/latte/x.rn",
+            "latte run -f write --duration 60m data_dir/latte/x.rn",
+            id="compound-long-option",
+        ),
+        pytest.param(
+            "latte run -f write -d 1h30m data_dir/latte/x.rn",
+            "latte run -f write --duration 60m data_dir/latte/x.rn",
+            id="compound-short-option",
+        ),
+        pytest.param(
+            "latte run -f write --duration=1000000 data_dir/latte/x.rn",
+            "latte run -f write --duration=1000000 data_dir/latte/x.rn",
+            id="cycle-count-kept",
+        ),
+    ],
+)
+def test_run_latte_thread_duration_overrides_time_based_duration(stress_cmd, expected_cmd):
+    tester = ClusterTesterForTests()
+    tester.params = FakeSCTConfiguration()
+    tester.loaders = MagicMock()
+    tester.db_cluster = MagicMock()
+
+    with patch("sdcm.tester.LatteStressThread") as latte_thread_mock:
+        tester.run_latte_thread(stress_cmd=stress_cmd, duration=60)
+
+    assert latte_thread_mock.call_args.kwargs["stress_cmd"] == expected_cmd
+    assert latte_thread_mock.call_args.kwargs["timeout"] == 60 * 60 + 600
+
+
+@pytest.mark.parametrize(
+    "stress_cmd, expected_cmd",
+    [
+        pytest.param(
+            "latte run -f write --duration=240m data_dir/latte/x.rn",
+            "latte run -f write --duration 30m data_dir/latte/x.rn",
+            id="long-option",
+        ),
+        pytest.param(
+            "latte run -f write -d 1h30m data_dir/latte/x.rn",
+            "latte run -f write --duration 30m data_dir/latte/x.rn",
+            id="compound-short-option",
+        ),
+        pytest.param(
+            "latte run -f write data_dir/latte/x.rn --duration=240m",
+            "latte run -f write data_dir/latte/x.rn --duration 30m",
+            id="duration-last",
+        ),
+        pytest.param(
+            "latte run -f write --duration=1000000 data_dir/latte/x.rn",
+            "latte run -f write --duration=1000000 data_dir/latte/x.rn",
+            id="cycle-count-kept",
+        ),
+    ],
+)
+def test_run_latte_thread_stress_duration_overrides_time_based_duration(stress_cmd, expected_cmd):
+    tester = ClusterTesterForTests()
+    tester.params = FakeSCTConfiguration()
+    tester.loaders = MagicMock()
+    tester.db_cluster = MagicMock()
+    tester._stress_duration = 30
+
+    with patch("sdcm.tester.LatteStressThread") as latte_thread_mock:
+        tester.run_latte_thread(stress_cmd=stress_cmd)
+
+    assert latte_thread_mock.call_args.kwargs["stress_cmd"] == expected_cmd
+    assert latte_thread_mock.call_args.kwargs["timeout"] == 30 * 60 + 600
+
+
+@pytest.mark.parametrize("record_hdr", [True, False])
+def test_run_latte_thread_forwards_record_hdr(record_hdr):
+    """'run_latte_thread' swallows unknown kwargs, so a missing pass-through would go unnoticed."""
+    with (
+        patch.object(LatteStressThread, "__init__", return_value=None) as mock_init,
+        patch.object(LatteStressThread, "run", return_value="thread-pool"),
+    ):
+        ClusterTester.run_latte_thread(
+            _fake_latte_tester(), stress_cmd="latte run -f load data_dir/latte/x.rn", duration=10, record_hdr=record_hdr
+        )
+
+    assert mock_init.call_args.kwargs["record_hdr"] is record_hdr
+
+
+def test_run_latte_thread_forwards_the_loader():
+    with (
+        patch.object(LatteStressThread, "__init__", return_value=None) as mock_init,
+        patch.object(LatteStressThread, "run", return_value="thread-pool"),
+    ):
+        ClusterTester.run_latte_thread(
+            _fake_latte_tester(), stress_cmd="latte run -f load data_dir/latte/x.rn", duration=10, loader="loader-2"
+        )
+
+    assert mock_init.call_args.kwargs["loader"] == "loader-2"

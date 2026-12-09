@@ -13,13 +13,12 @@
 
 
 import logging
-from typing import Literal, List, Union, Optional
+from typing import List, Literal, Optional, Union
 
-from pydantic import Field, field_validator, BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from sdcm.provision.common.builders import AttrBuilder
 from sdcm.sct_config import SCTConfiguration
-
 
 SEED_PROVIDERS = [
     "org.apache.cassandra.locator.SimpleSeedProvider",
@@ -146,18 +145,14 @@ class ScyllaYamlAttrBuilderBase(AttrBuilder):
 
     @property
     def _multi_region(self) -> bool:
-        """
-        Analog of TestConfig.MULTI_REGION
-        """
+        """Analog of TestConfig.MULTI_REGION"""
         if not self._regions:
             return False
         return len(self._regions) > 1
 
     @property
     def _intra_node_comm_public(self) -> bool:
-        """
-        Analog of TestConfig.INTRA_NODE_COMM_PUBLIC
-        """
+        """Analog of TestConfig.INTRA_NODE_COMM_PUBLIC"""
         return self.params.get("intra_node_comm_public")
 
     @property

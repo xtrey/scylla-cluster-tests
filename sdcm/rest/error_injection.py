@@ -10,8 +10,8 @@
 # Copyright (c) 2026 ScyllaDB
 from typing import TYPE_CHECKING
 
-from sdcm.rest.remote_curl_client import RemoteCurlClient
 from sdcm.remote.libssh2_client import Result
+from sdcm.rest.remote_curl_client import RemoteCurlClient
 
 if TYPE_CHECKING:
     from sdcm.cluster import BaseNode
@@ -41,7 +41,6 @@ class ErrorInjection(RemoteCurlClient):
 
     def remove_errors(self) -> Result:
         """Disables all currently active error injections."""
-
         return self.run_remoter_curl(method="DELETE", path="", params=None)
 
     def inject_error(self, error_name: str, one_shot: bool = False, data: dict[str, str] | None = None) -> Result:

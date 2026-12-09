@@ -14,17 +14,20 @@
 import base64
 import hashlib
 import logging
+from functools import cache, cached_property
 from ipaddress import ip_network
-from functools import cached_property, cache
 
 import boto3
 import botocore
 from mypy_boto3_ec2 import EC2Client, EC2ServiceResource
 
-from sdcm.test_config import TestConfig
 from sdcm.keystore import KeyStore
-from sdcm.utils.decorators import retrying
+from sdcm.test_config import TestConfig
 from sdcm.utils.aws_utils import tags_as_ec2_tags
+from sdcm.utils.builder_access import builder_ingress_diff, get_builder_ssh_sources
+from sdcm.utils.decorators import retrying
+from sdcm.utils.minicloud.addressing import MINICLOUD_REGION_INDEX_OFFSET
+from sdcm.utils.minicloud.endpoint import is_minicloud_active
 
 LOGGER = logging.getLogger(__name__)
 
@@ -32,6 +35,7 @@ LOGGER = logging.getLogger(__name__)
 class AwsRegion:
     SCT_VPC_NAME = "SCT-2-vpc"
     SCT_VPC_CIDR_TMPL = "10.{}.0.0/16"
+    SCT_VPCS_CIDR = "10.0.0.0/8"
     SCT_SECURITY_GROUP_NAME = "SCT-2-sg"
     SCT_TEST_SECURITY_GROUP_NAME_TMPL = "SCT-2-sg-{}"
     SCT_SUBNET_NAME = "SCT-2-subnet-{availability_zone}{subnet_index}"
@@ -39,6 +43,7 @@ class AwsRegion:
     SCT_ROUTE_TABLE_NAME = "SCT-2-rt{index}"
     SCT_KEY_PAIR_NAME = "scylla_test_id_ed25519"  # TODO: change legacy name to sct-keypair-aws
     SCT_SSH_GROUP_NAME = "SCT-ssh-sg"
+    SCT_BUILDER_GROUP_NAME = "SCT-builder-sg"
     SCT_SUBNET_PER_AZ = 2  # how many subnets to configure in each region.
     SCT_NODES_ROLE_ARN = "qa-scylla-manager-backup-role"
 
@@ -47,19 +52,17 @@ class AwsRegion:
         self.client: EC2Client = boto3.client("ec2", region_name=region_name)
         self.resource: EC2ServiceResource = boto3.resource("ec2", region_name=region_name)
 
-        # cause import straight from common create cyclic dependency; same for the
-        # minicloud package, whose config imports sct_config which imports this module
+        # cause import straight from common create cyclic dependency
         from sdcm.utils.common import all_aws_regions  # noqa: PLC0415
-        from sdcm.utils.minicloud.config import MINICLOUD_REGION_INDEX_OFFSET  # noqa: PLC0415
-        from sdcm.utils.minicloud.endpoint import is_minicloud_active  # noqa: PLC0415
 
+        self._is_minicloud = is_minicloud_active()
         region_index = all_aws_regions(cached=True).index(self.region_name)
         # In minicloud mode the emulated VPC must not share its CIDR with the real SCT VPC
         # of the same region: the host running the guests (an sct-runner, or any machine
         # inside a real SCT VPC) would route guest traffic out its own interface instead of
         # the minicloud TUN device. The offset moves emulated VPCs into the dedicated
         # 10.160.0.0/11 that the minicloud host routes cover - see MINICLOUD_HOST_VPC_ROUTES.
-        if is_minicloud_active():
+        if self._is_minicloud:
             region_index += MINICLOUD_REGION_INDEX_OFFSET
         cidr = ip_network(self.SCT_VPC_CIDR_TMPL.format(region_index))
         self.vpc_ipv4_cidr = cidr
@@ -304,9 +307,7 @@ class AwsRegion:
             igw.attach_to_vpc(VpcId=self.sct_vpc.vpc_id)
 
     def sct_route_table_name(self, index: int = None):
-        """
-        :param index: suffix of the route table name
-        """
+        """:param index: suffix of the route table name"""
         # For first subnet the main rout table will be used, so ignore the index number
         return self.SCT_ROUTE_TABLE_NAME.format(index="" if not index else f"-{index}")
 
@@ -721,6 +722,54 @@ class AwsRegion:
                 ]
             )
 
+    @property
+    def builder_security_group(self) -> EC2ServiceResource.SecurityGroup | None:
+        security_groups = self.client.describe_security_groups(
+            Filters=[{"Name": "tag:Name", "Values": [self.SCT_BUILDER_GROUP_NAME]}]
+        )
+        existing_sgs = security_groups.get("SecurityGroups", [])
+        if len(existing_sgs) == 0:
+            return None
+
+        assert len(existing_sgs) == 1, (
+            f"More than 1 Security group with {self.SCT_BUILDER_GROUP_NAME} found in {self.region_name}: {existing_sgs}!"
+        )
+        return self.resource.SecurityGroup(existing_sgs[0]["GroupId"])
+
+    def ensure_builder_security_group(self, sources: dict[str, list[str]]) -> EC2ServiceResource.SecurityGroup:
+        """Create the builder security group if missing and keep only the allowed ingress.
+
+        Allows SSH from `sources` and all traffic from the SCT VPCs: a test that runs on the builder
+        gets the logs of its nodes, which can be in another region and come over VPC peering.
+        """
+        security_group = self.builder_security_group
+        if security_group is None:
+            result = self.client.create_security_group(
+                Description="SSH to SCT Jenkins builders from allowed sources only",
+                GroupName=self.SCT_BUILDER_GROUP_NAME,
+                VpcId=self.sct_vpc.vpc_id,
+            )
+            security_group = self.resource.SecurityGroup(result["GroupId"])
+            LOGGER.info("'%s' with id '%s' created.", self.SCT_BUILDER_GROUP_NAME, security_group.group_id)
+        # the AWS cleanup deletes unattached security groups; this one is unattached while no builder runs
+        security_group.create_tags(
+            Tags=[{"Key": "Name", "Value": self.SCT_BUILDER_GROUP_NAME}, {"Key": "keep", "Value": "alive"}]
+        )
+        internal = {self.SCT_VPCS_CIDR: "SCT networks"}
+        revoke, authorize = builder_ingress_diff(security_group.ip_permissions, sources, internal)
+
+        if authorize:
+            LOGGER.info(
+                "Authorizing ingress to '%s' in %s: %s", self.SCT_BUILDER_GROUP_NAME, self.region_name, authorize
+            )
+            security_group.authorize_ingress(IpPermissions=authorize)
+
+        if revoke:
+            LOGGER.info("Revoking ingress from '%s' in %s: %s", self.SCT_BUILDER_GROUP_NAME, self.region_name, revoke)
+            security_group.revoke_ingress(IpPermissions=revoke)
+
+        return security_group
+
     def _get_ec2_key_fingerprint(self):
         """Return the SHA256 fingerprint of the EC2 key pair, or None if it doesn't exist."""
         try:
@@ -799,9 +848,47 @@ class AwsRegion:
     def sts(self):
         return boto3.client("sts", region_name=self.region_name)
 
+    @cached_property
+    def s3(self):
+        return boto3.client("s3", region_name=self.region_name)
+
+    @property
+    def backup_storage_bucket_name(self) -> str:
+        return f"manager-backup-tests-{self.region_name}"
+
+    def configure_backup_storage(self) -> None:
+        """Create the Manager backup bucket of the region, with the 7-day auto-deletion rule."""
+        bucket = self.backup_storage_bucket_name
+        create_params = {"Bucket": bucket}
+        if self.region_name != "us-east-1":
+            create_params["CreateBucketConfiguration"] = {"LocationConstraint": self.region_name}
+
+        try:
+            self.s3.create_bucket(**create_params)
+        except botocore.exceptions.ClientError as exc:
+            if exc.response["Error"]["Code"] != "BucketAlreadyOwnedByYou":
+                raise
+
+        if not self._is_minicloud:
+            self.s3.put_bucket_lifecycle_configuration(
+                Bucket=bucket,
+                LifecycleConfiguration={
+                    "Rules": [
+                        {
+                            "ID": "auto-deletion",
+                            "Status": "Enabled",
+                            "Filter": {},
+                            "Expiration": {"Days": 7},
+                            "NoncurrentVersionExpiration": {"NoncurrentDays": 7},
+                            "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7},
+                        }
+                    ]
+                },
+            )
+        LOGGER.info("Backup bucket '%s' configured", bucket)
+
     def configure_ssm(self, role_name=SCT_NODES_ROLE_ARN):
         """Ensure that SSM agent can work in the region by adding necessary IAM role and instance profile"""
-
         # Replace with the actual ARN of your IAM role created in step 1
         # Example: service-role/AWSSystemsManagerDefaultEC2InstanceManagementRole
         # Note: The 'service-role/' prefix is crucial when setting the value.
@@ -828,5 +915,8 @@ class AwsRegion:
         self.create_sct_subnets()
         self.create_sct_security_group()
         self.create_sct_ssh_security_group()
+        if not self._is_minicloud:
+            self.ensure_builder_security_group(get_builder_ssh_sources())
+        self.configure_backup_storage()
         self.configure_ssm()
         LOGGER.info("Region configured successfully.")

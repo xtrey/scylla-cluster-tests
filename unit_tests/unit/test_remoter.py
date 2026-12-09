@@ -11,34 +11,35 @@
 #
 # Copyright (c) 2020 ScyllaDB
 
-import os
 import getpass
+import os
 import threading
-from types import SimpleNamespace
-from typing import Union, Optional
 from logging import getLogger
+from types import SimpleNamespace
+from typing import Optional, Union
 from unittest.mock import patch
 
 import pytest
+from invoke.exceptions import UnexpectedExit
+
+from sdcm.cluster_k8s import KubernetesCluster
 
 # from parameterized import parameterized
-
 from sdcm.remote import (
-    RemoteLibSSH2CmdRunner,
-    RemoteCmdRunner,
     LocalCmdRunner,
+    RemoteCmdRunner,
+    RemoteLibSSH2CmdRunner,
     RetryableNetworkException,
     SSHConnectTimeoutError,
     shell_script_cmd,
 )
-from sdcm.remote.kubernetes_cmd_runner import KubernetesCmdRunner
 from sdcm.remote.base import CommandRunner, Result
+from sdcm.remote.kubernetes_cmd_runner import KubernetesCmdRunner
 from sdcm.remote.libssh2_client.exceptions import FailedToRunCommand, OpenChannelTimeout
 from sdcm.remote.remote_file import remote_file
 from sdcm.remote.remote_libssh_cmd_runner import MINICLOUD_CHANNEL_TIMEOUT_ALERT_THRESHOLD
 from sdcm.sct_events import Severity
 from sdcm.sct_events.system import TestFrameworkEvent
-from sdcm.cluster_k8s import KubernetesCluster
 
 
 class FakeKluster(KubernetesCluster):
@@ -464,43 +465,81 @@ class TestSudoAndRunShellScript:
         assert shell_script_cmd("true") == 'bash -cxe "true"'
 
 
+class _FakeRemoteFileRunner:
+    sf_data = sf_src = sf_dst = rf_src = rf_dst = None
+    hostname = "localhost"
+    command_to_run = ""
+    rf_data = "new"
+
+    def __init__(self, exists: bool = True):
+        self.exists = exists
+        self.commands = []
+
+    def run(self, cmd, *_, **__):
+        self.command_to_run = cmd
+        self.commands.append(cmd)
+        if cmd == "mktemp":
+            return Result(stdout="temporary\n")
+        elif cmd.startswith("test -e"):
+            return Result(stdout="exists\n" if self.exists else "")
+        elif 'stat -c "%U:%G"' in cmd:
+            return Result(stdout="bentsi:bentsi")
+        elif 'stat -c "%a"' in cmd:
+            return Result(stdout="644")
+        return Result(stdout="", stderr="")
+
+    def send_files(self, src: str, dst: str, *_, **__) -> bool:
+        with open(src, encoding="utf-8") as fobj:
+            self.sf_data = fobj.read()
+        self.sf_src = src
+        self.sf_dst = dst
+        return True
+
+    def receive_files(self, src: str, dst: str, *_, **__) -> bool:
+        assert self.exists, "must not copy a missing file"
+        with open(dst, "w", encoding="utf-8") as fobj:
+            fobj.write(self.rf_data)
+        self.rf_src = src
+        self.rf_dst = dst
+        return True
+
+    def sudo(self, cmd, *_, **__):
+        return self.run(cmd)
+
+
+def test_remote_file_missing_target_is_created():
+    """A file the image doesn't ship (e.g. io_properties.yaml on an image without an io preset) must be created, not fail on stat."""
+    remoter = _FakeRemoteFileRunner(exists=False)
+    some_file = "/etc/scylla.d/io_properties.yaml"
+    with remote_file(remoter=remoter, remote_path=some_file, sudo=True) as fobj:
+        assert fobj.getvalue() == ""
+        fobj.write("disks: []")
+    assert remoter.sf_data == "disks: []"
+    assert not any(cmd.startswith(("stat", "chown", "chmod")) for cmd in remoter.commands)
+
+
+def test_remote_file_probe_quotes_the_path():
+    """A path with a space must be probed as one path, or an existing file reads as missing and is overwritten."""
+    remoter = _FakeRemoteFileRunner()
+    with remote_file(remoter=remoter, remote_path="/tmp/config copy.yaml") as fobj:
+        assert fobj.getvalue() == "new"
+    assert remoter.commands[0] == "test -e '/tmp/config copy.yaml' && echo exists || true"
+
+
+def test_remote_file_probe_failure_raises():
+    """A remoter failure on the probe must raise, not read as a missing file that is then overwritten."""
+    remoter = _FakeRemoteFileRunner()
+    failure = UnexpectedExit(Result(command="test -e", exited=255))
+    with (
+        patch.object(remoter, "run", side_effect=failure),
+        pytest.raises(UnexpectedExit),
+        remote_file(remoter=remoter, remote_path="/some/path/some.file"),
+    ):
+        pass
+
+
 class TestRemoteFile:
-    @classmethod
-    def setup_class(cls) -> None:
-        class _Runner:
-            sf_data = sf_src = sf_dst = rf_src = rf_dst = None
-            hostname = "localhost"
-            command_to_run = ""
-            rf_data = "new"
-
-            def run(self, cmd, *_, **__):
-                self.command_to_run = cmd
-                if cmd == "mktemp":
-                    return Result(stdout="temporary\n")
-                elif 'stat -c "%U:%G"' in cmd:
-                    return Result(stdout="bentsi:bentsi")
-                elif 'stat -c "%a"' in cmd:
-                    return Result(stdout="644")
-                return Result(stdout="", stderr="")
-
-            def send_files(self, src: str, dst: str, *_, **__) -> bool:
-                with open(src, encoding="utf-8") as fobj:
-                    self.sf_data = fobj.read()
-                self.sf_src = src
-                self.sf_dst = dst
-                return True
-
-            def receive_files(self, src: str, dst: str, *_, **__) -> bool:
-                with open(dst, "w", encoding="utf-8") as fobj:
-                    fobj.write(self.rf_data)
-                self.rf_src = src
-                self.rf_dst = dst
-                return True
-
-            def sudo(self, cmd, *_, **__):
-                return self.run(cmd)
-
-        cls.remoter_cls = _Runner
+    remoter_cls = _FakeRemoteFileRunner
 
     def test_remote_file(self):
         remoter = self.remoter_cls()
@@ -554,7 +593,8 @@ class TestRemoteFile:
 
     def test_remote_file_empty_mktemp_raises(self):
         """If 'mktemp' comes back with an empty result, remote_file() must raise clearly
-        instead of proceeding with dst="" into a 300s retry loop that always fails."""
+        instead of proceeding with dst="" into a 300s retry loop that always fails.
+        """
 
         class _EmptyMktempRunner(self.remoter_cls):
             def run(self, cmd, *_, **__):
@@ -689,3 +729,89 @@ def test_minicloud_channel_timeout_alert_counts_a_wrapped_open_channel_timeout(_
             RemoteLibSSH2CmdRunner._run_on_retryable_exception(runner, wrapped, new_session=True, suppress_errors=True)
 
     assert RemoteLibSSH2CmdRunner._minicloud_channel_timeouts == {"10.0.0.5": 1}
+
+
+@pytest.mark.parametrize(
+    "stderr,expected",
+    [
+        pytest.param("Connection closed by 10.142.15.202 port 22\r\n", True, id="connection-closed"),
+        pytest.param(
+            "kex_exchange_identification: read: Connection reset by peer\r\nConnection reset by 10.142.15.202 port 22",
+            True,
+            id="kex-reset",
+        ),
+        pytest.param("ssh: connect to host 10.142.15.202 port 22: Connection refused\r\n", True, id="sshd-down"),
+        pytest.param("scylla-test@10.0.0.1: Permission denied (publickey).", False, id="auth-failure"),
+        pytest.param('rsync: link_stat "/tmp/x" failed: No such file or directory (2)', False, id="missing-file"),
+    ],
+)
+def test_copy_error_retryable_on_connection_refusal(stderr, expected):
+    """Sshd refusing a new connection is transient, so a file copy is retried; other errors are not."""
+    assert RemoteLibSSH2CmdRunner._is_copy_error_retryable(stderr) is expected
+
+
+@pytest.mark.parametrize("remoter_type", [RemoteCmdRunner, RemoteLibSSH2CmdRunner])
+def test_receive_files_retries_when_sshd_refuses_the_connection(remoter_type, tmp_path):
+    """A refused rsync falls back to scp, and a refused scp retries the copy, with either SSH transport.
+
+    rsync and scp run through LocalCmdRunner, which raises invoke's exceptions, not the libssh2 ones.
+    """
+    refused = UnexpectedExit(Result(command="copy", exited=255, stderr="Connection closed by 10.0.0.1 port 22"))
+    copied = Result(command="scp", exited=0)
+    runner = remoter_type(hostname="10.0.0.1", user="scylla-test", key_file="/dev/null")
+
+    with (
+        patch("sdcm.remote.remote_base.LocalCmdRunner") as local_runner,
+        patch("sdcm.utils.decorators.time.sleep") as sleep,
+        patch.object(remoter_type, "use_rsync", return_value=True),
+    ):
+        # 1st attempt: rsync and scp refused; 2nd attempt: rsync refused, scp copies
+        local_runner.return_value.run.side_effect = [refused, refused, refused, copied]
+        runner.receive_files(src="/tmp/system.log", dst=str(tmp_path))
+
+    assert local_runner.return_value.run.call_count == 4
+    sleep.assert_called_once()
+
+
+class _RefusingConnection:
+    """A libssh2 connection whose host answers, but rejects the key."""
+
+    def __init__(self):
+        self.opened = 0
+
+    def check_if_alive(self, timeout):
+        raise ConnectionError("not connected")
+
+    def close(self):
+        pass
+
+    def open(self, timeout):
+        self.opened += 1
+        raise PermissionError("userauth_publickey_fromfile")
+
+
+def _libssh2_runner(connection):
+    return SimpleNamespace(connection=connection, user="ubuntu", hostname="10.4.0.201", log=getLogger(__name__))
+
+
+def test_libssh2_is_up_keeps_and_logs_why_ssh_is_down(caplog):
+    """SCT-1439: 24 probes logged only "False", the AuthenticationError surfaced much later."""
+    connection = _RefusingConnection()
+    runner = _libssh2_runner(connection)
+
+    with caplog.at_level("DEBUG"):
+        assert RemoteLibSSH2CmdRunner.is_up(runner, timeout=0.01) is False
+
+    assert connection.opened >= 1
+    assert isinstance(runner.last_is_up_error, PermissionError)
+    assert "SSH to ubuntu@10.4.0.201 is not up" in caplog.text
+    assert "userauth_publickey_fromfile" in caplog.text
+
+
+def test_libssh2_is_up_clears_the_last_error_once_ssh_is_up():
+    connection = SimpleNamespace(check_if_alive=lambda timeout: True)
+    runner = _libssh2_runner(connection)
+    runner.last_is_up_error = PermissionError("old")
+
+    assert RemoteLibSSH2CmdRunner.is_up(runner, timeout=0.01) is True
+    assert runner.last_is_up_error is None

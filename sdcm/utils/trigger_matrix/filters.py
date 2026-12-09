@@ -14,6 +14,7 @@
 """Selecting which jobs of a matrix a given trigger should run."""
 
 import logging
+import re
 
 from sdcm.utils.trigger_matrix.models import JobConfig, job_arch
 from sdcm.utils.trigger_matrix.versions import _strip_version_qualifier
@@ -37,8 +38,9 @@ def filter_jobs(
         scylla_version: Original version string (e.g., master:latest) for include/exclude filtering.
         resolved_version: Full resolved version (e.g., 2025.1.3-rc1-...) for pre_release matching.
             Falls back to scylla_version when not provided.
-        labels_selector: Comma-separated labels — job must have ALL listed labels.
-            When None, no label filtering is applied.
+        labels_selector: Comma-separated labels — job must have ALL listed labels. An item may
+            list alternatives separated by "/", of which the job needs ANY: "gating,os-a/os-b"
+            selects the gating jobs labelled os-a or os-b. When None, no label filtering is applied.
         backend: Filter by backend (e.g., 'aws', 'gce', 'azure').
         skip_jobs: List of job names to skip.
         image_arch: Normalized CPU architecture from the provided image ('x86_64' or 'aarch64').
@@ -50,9 +52,12 @@ def filter_jobs(
     """
     skip_set = set(skip_jobs or [])
     pre_release_version = resolved_version or scylla_version
-    required_labels = set()
+    # Every group must be matched; a group is matched by any one of its labels
+    required_groups = []
     if labels_selector:
-        required_labels = {label.strip() for label in labels_selector.split(",") if label.strip()}
+        for item in labels_selector.split(","):
+            if group := {label.strip() for label in item.split("/") if label.strip()}:
+                required_groups.append(group)
 
     result = []
     for job in jobs:
@@ -100,10 +105,10 @@ def filter_jobs(
             )
             continue
 
-        # Skip by labels (AND logic: job must have ALL required labels)
-        if required_labels and not required_labels.issubset(set(job.labels)):
+        # Skip by labels (AND between the groups, OR within a group)
+        if not all(group & set(job.labels) for group in required_groups):
             logger.debug(
-                "Skipping job '%s': labels %s don't match selector %s", job.job_name, job.labels, required_labels
+                "Skipping job '%s': labels %s don't match selector %s", job.job_name, job.labels, labels_selector
             )
             continue
 
@@ -138,8 +143,10 @@ def _is_version_included(scylla_version: str, include_versions: list[str]) -> bo
 def _is_pre_release_match(scylla_version: str, resolved_version: str, pre_release: list[str]) -> bool:
     """Check if version contains a pre-release tag or is 'master'.
 
-    Mirrors groovy logic: version.contains("-${pr}"). Additionally allows
-    'master' through since master builds should always run these jobs.
+    The tag matches after any of the `-`, `~` and `.` separators, so it is found in the short RC
+    spellings (2026.4.0-rc1, 2026.4.0~rc1, 2026.4.0.rc1) and in the dotted full RC tag
+    (2026.3.0.rc1.0.20260730.726f67a532e2). It must not be followed by a digit, so rc1 does not
+    match rc10. 'master' always passes, since master builds should always run these jobs.
 
     Args:
         scylla_version: Original version (e.g., "master:latest", "2025.1:latest").
@@ -150,4 +157,4 @@ def _is_pre_release_match(scylla_version: str, resolved_version: str, pre_releas
 
     if original == "master":
         return True
-    return any(f"-{tag}" in resolved_version for tag in pre_release)
+    return any(re.search(rf"[.~-]{re.escape(tag)}(?!\d)", resolved_version) for tag in pre_release)

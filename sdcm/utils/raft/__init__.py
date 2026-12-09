@@ -1,25 +1,24 @@
 from __future__ import annotations
+
 import contextlib
 import logging
 import random
-
-from enum import Enum, StrEnum
 from abc import ABC, abstractmethod
-from typing import NamedTuple, Mapping, Iterable, Generator, TYPE_CHECKING
+from enum import Enum, StrEnum
+from typing import TYPE_CHECKING, Generator, Iterable, Mapping, NamedTuple
 
-
+from sdcm.rest.raft_api import RaftApi
+from sdcm.sct_events import Severity
 from sdcm.sct_events.database import DatabaseLogEvent
 from sdcm.sct_events.filters import EventsSeverityChangerFilter
 from sdcm.sct_events.health import ClusterHealthValidatorEvent
-from sdcm.sct_events import Severity
 from sdcm.utils.features import (
-    is_consistent_topology_changes_feature_enabled,
     is_consistent_cluster_management_feature_enabled,
+    is_consistent_topology_changes_feature_enabled,
     is_group0_limited_voters_enabled,
 )
 from sdcm.utils.health_checker import HealthEventsGenerator
 from sdcm.wait import wait_for
-from sdcm.rest.raft_api import RaftApi
 
 if TYPE_CHECKING:
     from sdcm.cluster import BaseNode, TokenRingMember
@@ -156,10 +155,15 @@ class RaftFeatureOperations(ABC):
             backend = "aws"
         return MessageTimeout(message_position.log_message, BACKEND_TIMEOUTS[backend][message_position.position])
 
-    def get_random_log_message(self, operation: TopologyOperations, seed: int | None = None):
-        random.seed(seed)
+    def get_random_log_message(self, operation: TopologyOperations, *, random_generator: random.Random):
+        """Pick one of the log patterns of ``operation`` to abort it at.
+
+        :param random_generator: random generator that picks the pattern; nemesis code passes
+            ``NemesisRunner.random`` so the pick replays from nemesis_seed. The global ``random``
+            module is never touched here.
+        """
         log_patterns = self.TOPOLOGY_OPERATION_LOG_PATTERNS.get(operation)
-        log_pattern = random.choice(log_patterns)
+        log_pattern = random_generator.choice(log_patterns)
         return self.get_message_waiting_timeout(log_pattern)
 
     def get_all_messages_timeouts(self, operation: TopologyOperations):
@@ -194,13 +198,13 @@ class RaftFeature(RaftFeatureOperations):
             return is_consistent_topology_changes_feature_enabled(session)
 
     def get_status(self) -> str:
-        """get raft status"""
+        """Get raft status"""
         with self._node.parent_cluster.cql_connection_patient_exclusive(node=self._node) as session:
             row = session.execute("SELECT * FROM system.scylla_local WHERE key = 'group0_upgrade_state'").one()
             return getattr(row, "value", "")
 
     def is_ready(self) -> bool:
-        """check if raft running
+        """Check if raft running
 
         According to https://docs.scylladb.com/branch-5.2/architecture/raft.html
         """
@@ -408,9 +412,7 @@ class RaftFeature(RaftFeatureOperations):
         This method generates health check events and never raises exceptions to avoid
         breaking the nemesis thread. Any exceptions are caught and converted to health events.
         """
-        LOGGER.debug(
-            "Check group0 and token ring consistency on node %s (host_id=%s)...", self._node.name, self._node.host_id
-        )
+        LOGGER.debug("Check group0 and token ring consistency on node %s...", self._node.name)
 
         try:
             # Filter out any None values from tokenring_members
@@ -431,8 +433,30 @@ class RaftFeature(RaftFeatureOperations):
                     error=warning_message,
                 )
 
+            if not group0_members and valid_tokenring_members:
+                # get_group0_members() returns [] when the read fails; without this the checks below pass vacuously
+                warning_message = (
+                    f"Node {self._node.name} could not read group0 members while the token ring has "
+                    f"{len(valid_tokenring_members)} member(s); group0/token-ring consistency was not checked"
+                )
+                LOGGER.warning(warning_message)
+                yield ClusterHealthValidatorEvent.Group0TokenRingInconsistency(
+                    severity=Severity.WARNING,
+                    node=self._node.name,
+                    error=warning_message,
+                )
+                return
+
             token_ring_node_ids = [member.host_id for member in valid_tokenring_members]
-            broken_hosts = self.search_inconsistent_host_ids()
+            # Healthy path: every group0 member is in the token ring and is a voter (or non-voters are
+            # legitimate under limited voters), so search_inconsistent_host_ids() (3 CQL connections
+            # + SSH) would find nothing.
+            if all(member.host_id in token_ring_node_ids for member in group0_members) and (
+                all(member.voter for member in group0_members) or self.is_limited_voters_enabled_cached()
+            ):
+                broken_hosts = []
+            else:
+                broken_hosts = self.search_inconsistent_host_ids()
 
             for member in group0_members:
                 if member.host_id in token_ring_node_ids and member.host_id not in broken_hosts:
@@ -451,11 +475,7 @@ class RaftFeature(RaftFeatureOperations):
                     error=error_message,
                 )
 
-            LOGGER.debug(
-                "Group0 and token-ring consistency check completed on node %s (host_id=%s)...",
-                self._node.name,
-                self._node.host_id,
-            )
+            LOGGER.debug("Group0 and token-ring consistency check completed on node %s", self._node.name)
         except Exception as exc:  # noqa: BLE001
             # Never raise exceptions from health checks - convert to health events instead
             error_message = (
@@ -489,6 +509,19 @@ class RaftFeature(RaftFeatureOperations):
             LOGGER.debug("Api response %s", result)
         except Exception as exc:  # noqa: BLE001
             LOGGER.error("Trigger read-barrier via rest api failed %s", exc)
+
+    def is_limited_voters_enabled_cached(self) -> bool:
+        """Check the group0 limited voters feature, caching a True result on the cluster.
+
+        Feature flags never turn off, so once True the cluster never reads it again.
+        """
+        cluster = self._node.parent_cluster
+        if not cluster.group0_limited_voters_enabled:
+            with cluster.cql_connection_patient_exclusive(node=self._node) as session:
+                if not is_group0_limited_voters_enabled(session):
+                    return False
+            cluster.group0_limited_voters_enabled = True
+        return True
 
     def search_inconsistent_host_ids(self) -> list[str]:
         """Search inconsistent hosts in group zero and token ring

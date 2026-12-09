@@ -41,13 +41,15 @@ Optionally, you can override default cloud instance type by providing `instance_
 
 # How to run artifacts tests using `hydra`
 
-If you want to run it locally you should use `ip_ssh_connections: 'public'`:
+If you run it from a laptop on `aws` or `gce`, SCT must reach the nodes over public IPs. Both
+backends set `scylla_network_config` by default, so `SCT_IP_SSH_CONNECTIONS` has no effect there;
+add the public network overlay to the commands below instead:
 
 ```sh
-export SCT_IP_SSH_CONNECTIONS=public
+--config configurations/network_config/test_communication_public.yaml
 ```
 
-and run one of the following commands:
+The `docker` commands need nothing extra. Run one of the following commands:
 
 
 ## CentOS 8
@@ -122,8 +124,11 @@ hydra run-test artifacts_test --backend gce --config test-cases/artifacts/centos
 Or automatically resolve the latest unified package:
 ```sh
 export SCT_SCYLLA_VERSION=relocatable:latest
-hydra run-test artifacts_test --backend aws --config test-cases/artifacts/centos9.yaml
+hydra run-test artifacts_test --backend aws --config test-cases/artifacts/amazon2023.yaml
 ```
+
+On AWS the test-case must set the distro AMI and its user (`ami_id_db_scylla`, `ami_db_scylla_user`),
+otherwise config load fails.
 
 For non-root offline installation:
 ```sh
@@ -141,6 +146,10 @@ Artifact tests use Scylla Doctor to validate the health of deployed Scylla insta
 The configured version is used for both:
 - Offline installations (downloading from S3)
 - Package manager installations (apt/yum/dnf)
+
+Artifact tests run the basic Scylla Doctor edition by default. The full edition (with analyzers),
+SD-only mode and the release gating trigger that validates new Scylla Doctor builds are described in
+[Scylla Doctor testing and release gating](./scylla-doctor-testing.md).
 
 ## Current Configuration
 

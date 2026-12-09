@@ -124,7 +124,10 @@ class ScyllaConfigMixin(BaseModel):
         description="When defined true, will install and start saslauthd service",
     )
     scylla_apt_keys: StringOrList = SctField(
-        description="APT keys for ScyllaDB repos",
+        description=(
+            "APT keys for ScyllaDB repos. A key that ScyllaDB publishes on downloads.scylladb.com is"
+            " fetched from there first; any other key comes from public keyservers"
+        ),
     )
     scylla_d_overrides_files: StringOrList = SctField(
         description="list of files that should upload to /etc/scylla.d/ directory to override scylla config files",
@@ -135,10 +138,6 @@ class ScyllaConfigMixin(BaseModel):
     )
     scylla_linux_distro: String = SctField(
         description="Distro and family for the DB node image, e.g. 'ubuntu-jammy' or 'debian-bookworm'.",
-        appendable=False,
-    )
-    scylla_linux_distro_loader: String = SctField(
-        description="Distro and family for the loader node image. Independent of the DB nodes, so loaders can run a different distro.",
         appendable=False,
     )
     scylla_network_config: list = SctField(
@@ -153,6 +152,11 @@ class ScyllaConfigMixin(BaseModel):
     scylla_repo: String = SctField(
         description="Url to the repo of scylla version to install scylla. Can provide specific version after a colon "
         "e.g: `https://s3.amazonaws.com/downloads.scylladb.com/deb/ubuntu/scylla-2021.1.list:2021.1.18`",
+    )
+    scylla_setup_no_raid: Boolean = SctField(
+        description="""Run scylla_setup with --no-raid-setup: no data disk is detected or formatted, and
+                       /var/lib/scylla stays a directory on the root filesystem, which must be XFS.
+                       For hosts without a free disk, e.g. a bare-metal host whose only disk holds the OS.""",
     )
     scylla_version: String = SctField(
         description="""Version of scylla to install, ex. '2.3.1'

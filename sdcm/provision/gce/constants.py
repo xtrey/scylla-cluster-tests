@@ -11,9 +11,7 @@
 #
 # Copyright (c) 2026 ScyllaDB
 
-"""
-Constants for GCE provisioning.
-"""
+"""Constants for GCE provisioning."""
 
 # Label constraints (GCE labels are more restrictive than AWS tags)
 MAX_LABEL_KEY_LENGTH = 63
@@ -26,9 +24,7 @@ DISK_TYPE_HYPERDISK_BALANCED = "hyperdisk-balanced"
 
 # Machine families whose boot disk must be Hyperdisk. GCE rejects every pd-* type
 # on these, so the configured root disk type cannot apply.
-HYPERDISK_ONLY_FAMILIES = frozenset({"n4", "n4a", "c4", "c4a", "z3"})
-
-BUNDLED_LOCAL_SSD_FAMILIES = frozenset({"z3"})
+HYPERDISK_ONLY_FAMILIES = frozenset({"n4", "n4a", "c4", "c4a", "c4d", "z3", "z4d"})
 
 # Disk interfaces
 DISK_INTERFACE_NVME = "NVME"

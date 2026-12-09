@@ -10,18 +10,18 @@
 # See LICENSE for more details.
 #
 # Copyright (c) 2025 ScyllaDB
-import os
-import re
-from dataclasses import replace as dc_replace
-from pathlib import Path
+lazy import os
+lazy import re
+lazy from dataclasses import replace as dc_replace
+lazy from pathlib import Path
 
-import click
-import yaml
+lazy import click
+lazy import yaml
 
 # sdcm.utils.nested_env_key is stdlib-only, so importing it here at module load time does
 # not pull in sdcm's boto3/google-cloud/azure-mgmt transitive dependencies and keeps this
 # CLI's lazy cloud-SDK import boundary intact (see the imports inside sizing_preview()).
-from sdcm.utils.nested_env_key import split_earliest_nested_key
+lazy from sdcm.utils.nested_env_key import split_earliest_nested_key
 
 _SSD_SUFFIX_RE = re.compile(r"-(\d+)ssd$")
 
@@ -132,7 +132,7 @@ def sizing_update_catalog(ctx, cloud):
 def sizing_resolve(ctx, vcpu, memory, disk, arch, role, region):
     # lazy: sdcm imports pull boto3/google-cloud/azure-mgmt — too heavy for CLI startup
     from sdcm.utils.cloud_catalog.instance_catalog import InstanceCatalog  # noqa: PLC0415
-    from sdcm.utils.cloud_catalog.instance_matcher import select_instance, NoMatchingInstanceError  # noqa: PLC0415
+    from sdcm.utils.cloud_catalog.instance_matcher import NoMatchingInstanceError, select_instance  # noqa: PLC0415
 
     catalog_dir = Path(__file__).parent / "data" / "instance_catalog"
     try:
@@ -226,9 +226,9 @@ def sizing_preview(  # noqa: PLR0912, PLR0914, PLR0915
     # lazy: sdcm imports pull boto3/google-cloud/azure-mgmt — too heavy for CLI startup
     from sdcm.utils.cloud_catalog.instance_catalog import InstanceCatalog  # noqa: PLC0415
     from sdcm.utils.cloud_catalog.instance_matcher import (  # noqa: PLC0415
+        NoMatchingInstanceError,
         is_literal_instance_type,
         select_instance,
-        NoMatchingInstanceError,
     )
 
     config_files = _resolve_config_files(config_files)

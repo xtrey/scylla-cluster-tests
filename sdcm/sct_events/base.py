@@ -13,26 +13,28 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
+import logging
+import pickle
+import re
 import time
 import uuid
-import pickle
-import fnmatch
-import logging
-from enum import Enum
-from json import JSONEncoder
-from types import new_class
-from typing import Any, Optional, Type, Dict, List, Tuple, Callable, Generic, TypeVar, Protocol, runtime_checkable
-from keyword import iskeyword
-from weakref import proxy as weakproxy
+from collections.abc import Iterable
 from datetime import datetime, timezone
-from functools import partialmethod, cached_property
+from enum import Enum
+from functools import cached_property, partialmethod
+from json import JSONEncoder
+from keyword import iskeyword
+from types import new_class
+from typing import Any, Callable, Dict, Generic, List, Optional, Protocol, Tuple, Type, TypeVar, runtime_checkable
+from weakref import proxy as weakproxy
 
-import yaml
 import dateutil.parser
+import yaml
 
 from sdcm import sct_abs_path
-from sdcm.sct_events import Severity, SctEventProtocol
+from sdcm.sct_events import SctEventProtocol, Severity
 from sdcm.sct_events.events_processes import EventsProcessesRegistry
 
 DEFAULT_SEVERITIES = sct_abs_path("defaults/severities.yaml")
@@ -117,6 +119,10 @@ class SctEvent:
         self.event_id = str(uuid.uuid4())
         self.log_level = LOG_LEVEL_MAPPING.get(severity, logging.ERROR)
         self.subcontext = []
+
+    def argus_aggregation_id(self) -> str:
+        """Id the Argus aggregator dedups on; events returning the same id are posted once per time window."""
+        return self.event_id
 
     @classmethod
     def is_abstract(cls) -> bool:
@@ -294,9 +300,7 @@ class SctEvent:
 
     @cached_property
     def subcontext_fields(self) -> list:
-        """
-        List of event fields that will be saved in raw_event.log for subcontext event
-        """
+        """List of event fields that will be saved in raw_event.log for subcontext event"""
         return []
 
     def to_json(self, encoder: Type[JSONEncoder] = JSONEncoder) -> str:
@@ -482,7 +486,6 @@ class LogEvent(Generic[T_log_event], InformationalEvent, abstract=True):
 
         Set `self._ready_to_publish' flag and return self.
         """
-
         try:
             splitted_line = line.split()
             if "T" in splitted_line[0]:
@@ -538,6 +541,41 @@ class LogEvent(Generic[T_log_event], InformationalEvent, abstract=True):
         return fmt
 
 
+def find_log_event(patterns: Iterable[Tuple[re.Pattern, LogEventProtocol]], line: str) -> Optional[LogEventProtocol]:
+    """Return the event of the first pattern that matches the log line, or None.
+
+    The returned event is the prototype object stored in `patterns`, not a copy. Callers that publish it directly
+    share it with every other reader of `patterns`; clone it first when it is modified (e.g. severity) or when
+    several threads read the same patterns.
+    """
+    return next((event for pattern, event in patterns if pattern.search(line)), None)
+
+
+def publish_log_line_event(
+    patterns: Iterable[Tuple[re.Pattern, LogEventProtocol]],
+    line: str,
+    node,
+    line_number: int,
+    event_id: Optional[str] = None,
+    stop_test_on_failure: bool = True,
+) -> bool:
+    """Publish a private copy of the first event matching the log line; return whether one was published.
+
+    The copy carries `event_id` (when given) to connect it to the stress load, and its CRITICAL severity is lowered
+    to ERROR when `stop_test_on_failure` is False. Safe to call from several threads sharing the same `patterns`.
+    """
+    prototype = find_log_event(patterns, line)
+    if prototype is None:
+        return False
+    event = prototype.clone()
+    if event_id:
+        event.event_id = event_id
+    if event.severity == Severity.CRITICAL and not stop_test_on_failure:
+        event.severity = Severity.ERROR
+    event.add_info(node=node, line=line, line_number=line_number).publish()
+    return True
+
+
 __all__ = (
     "SctEvent",
     "SctEventProtocol",
@@ -545,6 +583,8 @@ __all__ = (
     "BaseFilter",
     "LogEvent",
     "LogEventProtocol",
+    "find_log_event",
+    "publish_log_line_event",
     "T_log_event",
     "add_severity_limit_rules",
     "max_severity",

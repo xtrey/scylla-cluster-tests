@@ -10,23 +10,24 @@
 # See LICENSE for more details.
 #
 # Copyright (c) 2023 ScyllaDB
-import sys
 import logging
-from typing import Any
+import sys
 from functools import cached_property
+from typing import Any
 
 import click
-import requests
-from google.oauth2 import service_account
-from google.cloud import compute_v1
-from google.api_core.extended_operation import ExtendedOperation
 import google.api_core.exceptions
+import requests
+from google.api_core.extended_operation import ExtendedOperation
+from google.cloud import compute_v1
+from google.oauth2 import service_account
 
-from sdcm.utils.gce_region import GceRegion
-from sdcm.utils.gce_utils import SUPPORTED_PROJECTS, SUPPORTED_REGIONS
-from sdcm.utils.context_managers import environment
-from sdcm.sct_runner import GceSctRunner
 from sdcm.keystore import KeyStore
+from sdcm.sct_runner import BUILDER_KEEP_HOURS, GceSctRunner
+from sdcm.utils.builder_access import get_builder_ssh_sources
+from sdcm.utils.context_managers import environment
+from sdcm.utils.gce_region import BUILDER_NETWORK_TAG, GceRegion
+from sdcm.utils.gce_utils import SUPPORTED_PROJECTS, SUPPORTED_REGIONS
 
 LOGGER = logging.getLogger(__name__)
 
@@ -89,7 +90,7 @@ class GceBuilder:
     It creates a launch template based on sct-runner image, and adds configuration needed in Jenkins to use it
     """
 
-    VERSION = "v9"
+    VERSION = "v13"
 
     def __init__(self, region: GceRegion):
         self.region = region
@@ -216,16 +217,19 @@ class GceBuilder:
         metadata = compute_v1.Metadata()
         metadata.items += [{"key": "RunByUser", "value": "QA"}]
         metadata.items += [{"key": "NodeType", "value": "builder"}]
-        metadata.items += [{"key": "keep", "value": "alive"}]
+        metadata.items += [{"key": "keep", "value": BUILDER_KEEP_HOURS}]
+        metadata.items += [{"key": "keep_action", "value": "terminate"}]
         metadata.items += [{"key": "billing_project", "value": "sct-runners"}]
         template.properties.metadata = metadata
 
         template.properties.labels = {
             "runbyuser": "qa",
             "nodetype": "builder",
-            "keep": "alive",
+            "keep": BUILDER_KEEP_HOURS,
+            "keep_action": "terminate",
             "billing_project": "sct-runners",
         }
+        template.properties.tags = compute_v1.Tags(items=[BUILDER_NETWORK_TAG])
 
         template_client = compute_v1.InstanceTemplatesClient(credentials=self.credentials)
         try:
@@ -240,6 +244,7 @@ class GceBuilder:
         return template_client.get(project=self.region.project, instance_template=self.name)
 
     def configure(self):
+        self.region.configure_builder_firewall(get_builder_ssh_sources())
         self._create_launch_template()
         self._add_cloud_configuration_to_jenkins()
 

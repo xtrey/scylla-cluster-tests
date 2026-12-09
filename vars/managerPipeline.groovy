@@ -33,7 +33,9 @@ def triggerJob(String jobToTrigger, def parameterList = [], boolean propagate = 
 
 
 def completed_stages = [:]
-def (testDuration, testRunTimeout, runnerTimeout, collectLogsTimeout, resourceCleanupTimeout) = [0,0,0,0,0]
+// keep these in the script binding (no `def`) so call() and post{} can read them; log collection
+// and cleanup default to 30 minutes so they still run when 'Get test duration' fails
+(testDuration, testRunTimeout, runnerTimeout, collectLogsTimeout, resourceCleanupTimeout) = [0,0,0,30,30]
 
 def call(Map pipelineParams) {
 
@@ -286,7 +288,7 @@ def call(Map pipelineParams) {
             }
             stage('Create SCT Runner') {
                 options {
-                    timeout(time: 5, unit: 'MINUTES')
+                    timeout(time: 10, unit: 'MINUTES')
                 }
                 steps {
                     script {
@@ -357,6 +359,9 @@ def call(Map pipelineParams) {
                                             export SCT_OCI_REGION_NAME=${oci_region}
                                         fi
                                         export SCT_CONFIG_FILES=${test_config}
+                                        if [[ -n "${params.requested_by_user ? params.requested_by_user : ''}" ]] ; then
+                                            export BUILD_USER_REQUESTED_BY=${params.requested_by_user}
+                                        fi
                                         export SCT_COLLECT_LOGS=false
 
                                         if [[ -n "${params.backup_bucket_backend}" ]] ; then
@@ -470,7 +475,8 @@ def call(Map pipelineParams) {
                                         [$class: 'StringParameterValue', name: 'target_scylla_mgmt_agent_address', value: params.scylla_mgmt_agent_address],
                                         [$class: 'StringParameterValue', name: 'TARGET_MANAGER_VERSION', value: params.manager_version],
                                         [$class: 'StringParameterValue', name: 'provision_type', value: params.provision_type],
-                                        [$class: 'StringParameterValue', name: 'requested_by_user', value: params.requested_by_user]
+                                        [$class: 'StringParameterValue', name: 'requested_by_user', value: params.requested_by_user],
+                                        [$class: 'StringParameterValue', name: 'billing_project', value: params.billing_project]
                                     ]
                                 } else {
                                     repoParams = [
@@ -478,7 +484,8 @@ def call(Map pipelineParams) {
                                         [$class: 'StringParameterValue', name: 'scylla_mgmt_agent_address', value: params.scylla_mgmt_agent_address],
                                         [$class: 'StringParameterValue', name: 'manager_version', value: params.manager_version],
                                         [$class: 'StringParameterValue', name: 'provision_type', value: params.provision_type],
-                                        [$class: 'StringParameterValue', name: 'requested_by_user', value: params.requested_by_user]
+                                        [$class: 'StringParameterValue', name: 'requested_by_user', value: params.requested_by_user],
+                                        [$class: 'StringParameterValue', name: 'billing_project', value: params.billing_project]
                                     ]
                                 }
                                 triggerJob(fullJobPath, repoParams)
@@ -578,14 +585,12 @@ def call(Map pipelineParams) {
                     def clean_resources = completed_stages['clean_resources']
                     def send_email = completed_stages['send_email']
                     def clean_sct_runner = completed_stages['clean_sct_runner']
-                    sh """
-                        echo "'provision_resources' stage is completed: $provision_resources"
-                        echo "'run_tests' stage is completed: $run_tests"
-                        echo "'collect_logs' stage is completed: $collect_logs"
-                        echo "'clean_resources' stage is completed: $clean_resources"
-                        echo "'send_email' stage is completed: $send_email"
-                        echo "'clean_sct_runner' stage is completed: $clean_sct_runner"
-                    """
+                    echo "'provision_resources' stage is completed: $provision_resources"
+                    echo "'run_tests' stage is completed: $run_tests"
+                    echo "'collect_logs' stage is completed: $collect_logs"
+                    echo "'clean_resources' stage is completed: $clean_resources"
+                    echo "'send_email' stage is completed: $send_email"
+                    echo "'clean_sct_runner' stage is completed: $clean_sct_runner"
                     if (!completed_stages['clean_resources']) {
                         catchError {
                             script {

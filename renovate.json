@@ -6,7 +6,7 @@
   ],
   "commitBodyTable": true,
   "constraints": {
-    "uv": "0.12.23"
+    "uv": "0.13.8"
   },
   "recreateWhen": "always",
   "ignorePresets": [
@@ -147,6 +147,15 @@
       ]
     },
     {
+      "description": "Shared by every branch: pr-require-backport-label.yaml expands backport-all-live into all live backport labels",
+      "matchPackageNames": [
+        "scylladb/github-automation"
+      ],
+      "addLabels": [
+        "backport-all-live"
+      ]
+    },
+    {
       "groupName": null,
       "matchManagers": [
         "helm-values"
@@ -166,7 +175,8 @@
       ],
       "addLabels": [
         "test-provision-minicloud-aws",
-        "test-provision-minicloud-gce"
+        "test-provision-minicloud-gce",
+        "test-provision-minicloud-azure"
       ]
     },
     {
@@ -194,7 +204,13 @@
     }
   ],
   "vulnerabilityAlerts": {
-    "enabled": true
+    "enabled": true,
+    "groupName": "security updates",
+    "groupSlug": "security-updates",
+    "separateMajorMinor": false,
+    "commitMessageAction": "apply",
+    "commitMessageTopic": "security fixes",
+    "commitMessageExtra": ""
   },
   "osvVulnerabilityAlerts": true,
   "github-actions": {

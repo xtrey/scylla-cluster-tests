@@ -21,7 +21,7 @@ uv sync
 > controls the Python version used across CI and all developer environments. If you need a different
 > Python version locally to work around a dependency build failure, make the change temporarily in
 > your local workspace **without staging or committing it**. Instead, add a PR comment describing
-> the compatibility issue (e.g. "fastavro 1.11.1 fails to build on Python 3.14; tests were run
+> the compatibility issue (e.g. "fastavro 1.11.1 fails to build on Python 3.15; tests were run
 > locally with Python 3.12") so maintainers can decide whether to update the pinned version.
 
 ### Using Hydra (Docker/Podman container environment)
@@ -40,8 +40,8 @@ hydra bash
 # All unit tests
 uv run sct.py unit-tests
 
-# Specific unit test
-uv run sct.py unit-tests -t test_config.py
+# Specific unit test (path relative to unit_tests/)
+uv run sct.py unit-tests -t unit/test_config.py
 ```
 
 #### Run integration tests
@@ -213,74 +213,17 @@ A pruned nemesis emits exactly one `SKIPPED` Argus row at precheck time. If ever
 
 ### Code Style Guidelines
 
-**IMPORTANT: Avoid inline imports at all cost**
+The coding standards live in [docs/standards/](docs/standards/), indexed in
+[docs/INDEX.md](docs/INDEX.md). Reviews follow [REVIEW.md](REVIEW.md). Do not
+restate a standard here; change it with the `updating-standards` skill. Read the
+standard before you change code in its area:
 
-- All imports at the top of the file, NOT inside functions/methods
-- **Exception:** Only for hard-to-overcome cyclic dependencies (add comment above the import explaining why)
-
-**Import grouping standard:**
-1. Built-in modules (e.g., `import os`, `from typing import List`)
-2. Third-party modules (e.g., `import pytest`, `from boto3 import client`)
-3. Internal modules (e.g., `from sdcm.cluster import BaseNode`)
-
-Separate each group with a blank line.
-Within each group, sort imports alphabetically.
-
-**Logging convention:**
-- Use uppercase `LOGGER` for module-level loggers: `LOGGER = logging.getLogger(__name__)`
-- This ensures consistency across the codebase
-
-**HTTP/Curl Conventions:**
-- All `remoter.run("curl ...")` calls must use `curl_with_retry()` from `sdcm/utils/curl.py`
-- `curl_with_retry()` retries connection resets (curl exit 35/56, which plain `--retry` does NOT retry) by default: it adds `--retry-all-errors` through `RETRY_ALL_ERRORS_PROBE`, a runtime capability check that expands to nothing on distros with curl < 7.71 - safe on any node
-- Never write a bare `--retry-all-errors` literal in shell/userdata scripts - use the `RETRY_ALL_ERRORS_PROBE` constant (or its snippet verbatim in plain-string scripts); the bare flag hard-fails on curl < 7.71 (rhel7/8-family, ubuntu2004)
-- Keep the probe quote-free so it works inside both single-quoted and double-quoted command wrappers
-- For non-idempotent requests (POST/PUT/DELETE), always set `retry_all_errors=False`
-- All `requests` calls must go through a session with retry adapter (pattern: `sdcm/rest/rest_client.py`)
-- Localhost calls may use `retry=0` but must still use the utility for consistent `--connect-timeout`
-- Document any exceptions with `# no-retry: <reason>` comments
-
-Full reference (defaults, probe rationale, curl-in-bash patterns, compliance greps): [docs/http-retry-conventions.md](docs/http-retry-conventions.md)
-
-### Method Signature Changes (Override Safety)
-
-**CRITICAL**: SCT uses deep class hierarchies (e.g., `BaseCluster` -> `AWSCluster` -> `MonitorSetEKS`).
-When modifying a method signature in a parent class:
-
-1. Search for ALL overrides: `grep -rn "def <method_name>" sdcm/ unit_tests/`
-2. Update every override to accept and forward the new parameter
-3. Update test stubs in `unit_tests/` that override the same method (e.g., `dummy_remote.py`, `test_cluster.py`)
-4. If using `**kwargs` in overrides, verify the parameter actually reaches `super()`
-
-Failure to do this causes runtime `TypeError` that isn't caught by linting or unit tests.
-See PR #14113 for a real-world example of this failure pattern (caused by PR #13445 missing an override in `cluster_k8s/eks.py`).
-
-High-risk methods with 5+ overrides: `add_nodes`, `_create_instances`, `wait_for_init`, `destroy`.
-
-### Unit Testing Guidelines
-
-**IMPORTANT: Use pytest style, NOT class-based tests**
-
-All unit tests in `unit_tests/` should follow pytest conventions:
-
-**❌ DON'T:** Use `class Test*` groupings — whether `unittest.TestCase` subclasses or plain pytest classes. Avoid `setUp()`, `self.assertEqual()`, and class methods for shared logic.
-
-**✅ DO:** Use top-level `def test_*` functions, fixtures, and simple `assert` statements. Use module-level helper functions for shared setup logic.
-
-**Key Principles:**
-
-1. **Use fixtures for setup/teardown** - `@pytest.fixture` to avoid code repetition, access via function parameters
-2. **Use parametrize for multiple test cases** - `@pytest.mark.parametrize("input,expected", [...])` for efficient variation testing
-3. **Scope fixtures appropriately** - Use `scope="module"` for expensive setup, `scope="function"` (default) for clean state
-4. **Use conftest.py for shared fixtures** - Place common fixtures in `unit_tests/conftest.py`, auto-discovered by pytest
-5. **Prefer simple assertions** - Use `assert x == y` not `self.assertEqual(x, y)`
-
-## Documentation Standards
-
-- **Docstrings**: Google Python format (Args, Returns, Raises sections)
-- **Config parameters**: Include type, default, valid range, and example. See [docs/sct-configuration.md](docs/sct-configuration.md)
-- **Code comments**: Explain "why" not "what" — focus on intent and non-obvious constraints
-- **Breaking changes**: Bold formatting, before/after examples, migration paths
+- [Coding style](docs/standards/python/coding-style.md): imports, logging, docstrings, comments, error handling.
+- [Class hierarchies](docs/standards/python/class-hierarchies.md): base class signature changes.
+- [Remote commands and HTTP](docs/standards/python/remote-commands.md): curl, `requests`, package installs.
+- [Unit tests](docs/standards/testing/unit-tests.md): pytest structure.
+- [Configuration options](docs/standards/config/configuration-options.md): new SCT options.
+- [Commits and pull requests](docs/standards/global/commits-and-pull-requests.md): commit messages and labels.
 
 ## Environment Variables
 
@@ -300,8 +243,8 @@ Critical environment variables:
 
 ### Python Version Compatibility
 
-`.python-version` is pinned to a specific version (currently `3.14`) and **must never be modified in a commit**.
-If a dependency fails to build with the pinned version (e.g. `fastavro` wheel not yet available for `3.14`):
+`.python-version` is pinned to a specific version (currently `3.15`) and **must never be modified in a commit**.
+If a dependency fails to build with the pinned version (e.g. `fastavro` wheel not yet available for `3.15`):
 
 1. Temporarily override it in your local workspace only: `echo "3.12" > .python-version` (do **not** stage this file)
 2. Create the venv and run tests: `uv sync && .venv/bin/python -m pytest …`
@@ -340,12 +283,17 @@ Modular, task-specific guidance for AI agents lives in the `skills/` directory. 
 | Skill | Description | Path |
 |-------|-------------|------|
 | code-review | Guides AI-assisted code review of SCT PRs. Use when reviewing diffs, checking override compatibility, verifying import conventions, or assessing backend impact. | `skills/code-review/SKILL.md` |
+| running-ai-reviewers | Runs Claude or CodeRabbit locally with the `REVIEW.md` rules; prints the review, posts nothing. Use to review a branch or PR before or without a PR comment. | `skills/running-ai-reviewers/SKILL.md` |
+| discovering-standards | Discovers the coding standards of SCT, writes `docs/standards/` and `docs/INDEX.md`, and updates `REVIEW.md`. Use when the standards must be discovered or refreshed. | `skills/discovering-standards/SKILL.md` |
+| updating-standards | Adds or changes one coding standard in `docs/standards/` and its `docs/INDEX.md` entry. Use when a convention is stated or settled in a review. | `skills/updating-standards/SKILL.md` |
 | designing-skills | Guides the design and structuring of AI agent skills for SCT. Use when creating new skills, reviewing existing skills, or editing SKILL.md files. | `skills/designing-skills/SKILL.md` |
 | fix-backport-conflicts | Fix inline merge conflict markers in backport PRs. Use when a backport PR has unresolved conflict markers or a cherry-pick produced merge conflicts. | `skills/fix-backport-conflicts/SKILL.md` |
 | profiling-sct-code | Profile Python code in SCT to find CPU, memory, and concurrency bottlenecks. Use when a test or operation is unexpectedly slow or memory usage grows unbounded. | `skills/profiling-sct-code/SKILL.md` |
-| perf-weekly-status-report | Generate Gmail-compatible HTML performance weekly status reports from Argus CLI data. Use when producing a weekly perf summary, aggregating latency and throughput results, or creating a status email for stakeholders. | `skills/perf-weekly-status-report/SKILL.md` |
+| perf-weekly-status-report | Generate Gmail-compatible HTML performance weekly status reports from Argus CLI data. Use when producing a weekly perf summary, aggregating latency and throughput results, or creating a status email for stakeholders. Also refreshes the Perf Weekly Trends dashboard (Claude Artifact). | `skills/perf-weekly-status-report/SKILL.md` |
 | test-run-comparison-reports | Generate Confluence-compatible HTML comparison pages from multiple SCT test runs. Use when comparing performance or elasticity test results across runs with different parameters (instance types, configurations, versions). | `skills/test-run-comparison-reports/SKILL.md` |
-| writing-plans | Use when asked to generate an implementation plan, draft a plan, or design a phased feature rollout for SCT. | `skills/writing-plans/SKILL.md` |
+| writing-intents | Writes the intent of a change: the problem, who it affects, the evidence, and the definition of done, in `docs/plans/<feature>/<change>/intent.md`. Use when stating the problem before a design. | `skills/writing-intents/SKILL.md` |
+| writing-specs | Writes the design spec of a change in `docs/plans/<feature>/<change>/spec.md`. Use when a change needs a design review document. | `skills/writing-specs/SKILL.md` |
+| writing-plans | Use when asked to generate an implementation plan, draft a plan, design a phased feature rollout for SCT, or plan the build of a spec. | `skills/writing-plans/SKILL.md` |
 | writing-unit-tests | Guides writing and debugging unit tests for SCT using pytest. Use when creating test files in unit_tests/, adding test cases, or mocking external services. | `skills/writing-unit-tests/SKILL.md` |
 | writing-integration-tests | Guides writing integration tests that interact with real external services. Use when creating tests requiring Docker, AWS, GCE, Azure, OCI, or Kubernetes backends. | `skills/writing-integration-tests/SKILL.md` |
 | commit-summary | Generate weekly commit summary reports for the SCT repository | `skills/commit-summary/SKILL.md` |
@@ -355,6 +303,9 @@ Modular, task-specific guidance for AI agents lives in the `skills/` directory. 
 | labeling-pipelines | Guides bulk-labeling and linting test-case YAML files with test_metadata. Use when finding coverage gaps, auto-fixing mismatches, or auditing label accuracy across a directory. | `skills/labeling-pipelines/SKILL.md` |
 | stack-sync | Manage stacked PRs via the gh-stack CLI extension (native GitHub stacked PR support). Use when splitting a large change into a chain of small reviewable PRs, checking stack status, or syncing/rebasing/merging stack layers. | `skills/stack-sync/SKILL.md` |
 | downscaling-for-minicloud | Guides shrinking an SCT test-case so it runs against minicloud, the local QEMU/KVM cloud emulator, on a single host. Use when validating a change locally before spending cloud time, fitting a test-case into host RAM, writing a configurations/minicloud overlay, or triaging a local run. | `skills/downscaling-for-minicloud/SKILL.md` |
+| running-staging-jobs | Guides proving an SCT PR on real Jenkins with per-PR staging copies of the affected pipelines. Use when asked to run staging for a PR, or when a staging build ran with wrong parameters or an old revision. | `skills/running-staging-jobs/SKILL.md` |
+| updating-runner-images | Guides rolling out a new SCT runner image to AWS, GCE, Azure and OCI and moving the Jenkins builders onto it. Use when bumping SctRunner.VERSION, running create-runner-image or configure-jenkins-builders, bumping builder versions and labels, or when a runner from a new image doesn't boot. | `skills/updating-runner-images/SKILL.md` |
+| perf-version-comparison | Generate a standalone HTML report with per-metric tables and bar charts comparing predefined-throughput-steps or simple-query microbenchmark results across ScyllaDB versions. Use when comparing the same test between versions (release vs RC vs master) from Argus run IDs. | `skills/perf-version-comparison/SKILL.md` |
 
 When creating a new skill, follow the process in `skills/designing-skills/workflows/create-a-skill.md`.
 
@@ -364,8 +315,11 @@ I have strict standards for feature planning. You can find the full guidelines i
 
 **Rule:** When I ask you to "generate an implementation plan" or "draft a plan", you MUST read `docs/plans/INSTRUCTIONS.md` and follow the structure defined there. Do not apply this format to regular coding questions.
 
-**Plan types:** The `writing-plans` skill supports two formats:
+**Plan types:** The `writing-plans` skill supports three formats:
 - **Full plans** (7-section, `docs/plans/`): For multi-phase work, 1K+ LOC. Requires YAML frontmatter, MASTER.md registration, and progress.json tracking. PRs with a `plans` label use this format.
 - **Mini-plans** (4-section, `docs/plans/mini-plans/`): For single-PR changes under ~1K LOC. No frontmatter, no registration. Disposable after merge.
+- **Spec plans** (`docs/plans/<feature>/<change>/plan.md`): The build plan of a spec in the same directory. No frontmatter, no registration. Local by default.
 
-The skill routes automatically based on the PR `plans` label, user input, or task size estimate.
+The skill routes automatically based on a flow spec, the PR `plans` label, user input, or task size estimate.
+
+**Development flow:** A big change, or a change to the SCT architecture, can have an intent, a spec, and a plan in `docs/plans/<feature>/<change>/`. The flow is optional. See [docs/development-flow.md](docs/development-flow.md). The coding standards are indexed in [docs/INDEX.md](docs/INDEX.md), and the review guide is [REVIEW.md](REVIEW.md). A review of a change follows `REVIEW.md`.

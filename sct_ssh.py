@@ -10,43 +10,42 @@
 # See LICENSE for more details.
 #
 # Copyright (c) 2022 ScyllaDB
-import logging
-import os
-import pty
-import shlex
-import socket
-import subprocess
-import sys
-from functools import singledispatch, cached_property
+lazy import logging
+lazy import os
+lazy import pty
+lazy import shlex
+lazy import socket
+lazy import subprocess
+lazy import sys
 
-import click
-import questionary
-from questionary import Choice
-from google.cloud import compute_v1
-from azure.mgmt.compute.models import VirtualMachine
+lazy import click
+lazy import questionary
+lazy from azure.mgmt.compute.models import VirtualMachine
+lazy from google.cloud import compute_v1
+lazy from oci.core.models import Instance as OciInstance
+lazy from questionary import Choice
 
-from sdcm.cluster import BaseScyllaCluster, BaseCluster, BaseNode
-from sdcm.remote import RemoteCmdRunnerBase
-from sdcm.sct_config import SCTConfiguration
-from sdcm.utils.azure_utils import AzureService, list_instances_azure
-from sdcm.utils.common import (
-    list_instances_aws,
-    get_free_port,
-    list_instances_gce,
-    gce_meta_to_dict,
+lazy from sdcm.utils.aws_region import AwsRegion
+lazy from sdcm.utils.azure_utils import AzureService, list_instances_azure
+lazy from sdcm.utils.common import (
     SSH_KEY_AWS_DEFAULT,
-    SSH_KEY_GCE_DEFAULT,
     SSH_KEY_AZURE_DEFAULT,
+    SSH_KEY_GCE_DEFAULT,
     download_dir_from_cloud,
+    gce_meta_to_dict,
+    get_free_port,
+    list_instances_aws,
+    list_instances_gce,
 )
-from sdcm.utils.gce_utils import (
-    gce_public_addresses,
+lazy from sdcm.utils.db_packages_update import ScyllaDBCluster
+lazy from sdcm.utils.decorators import retrying
+lazy from sdcm.utils.gce_utils import (
     gce_private_addresses,
-    get_gce_compute_instances_client,
+    gce_public_addresses,
     gce_set_tags,
+    get_gce_compute_instances_client,
 )
-from sdcm.utils.aws_region import AwsRegion
-from sdcm.utils.decorators import retrying
+lazy from sdcm.utils.oci_utils import get_oci_instance_ips, list_instances_oci
 
 LOGGER = logging.getLogger(__name__)
 
@@ -55,64 +54,38 @@ def get_region(instance: dict) -> str:
     return instance.get("Placement").get("AvailabilityZone")[:-1]
 
 
-@singledispatch
 def get_tags(instance) -> dict:
+    if isinstance(instance, dict):
+        return {i["Key"]: i["Value"] for i in instance["Tags"]}
+    if isinstance(instance, compute_v1.Instance):
+        return gce_meta_to_dict(instance.metadata)
+    if isinstance(instance, VirtualMachine):
+        return instance.tags
+    if isinstance(instance, OciInstance):
+        return (instance.defined_tags or {}).get("sct", {})
     raise NotImplementedError()
 
 
-@get_tags.register
-def _(instance: dict) -> dict:
-    return {i["Key"]: i["Value"] for i in instance["Tags"]}
-
-
-@get_tags.register
-def _(instance: compute_v1.Instance) -> dict:
-    return gce_meta_to_dict(instance.metadata)
-
-
-@get_tags.register
-def _(instance: VirtualMachine) -> dict:
-    return instance.tags
-
-
-@singledispatch
 def get_name(instance):
+    if isinstance(instance, dict):
+        return get_tags(instance).get("Name")
+    if isinstance(instance, (compute_v1.Instance, VirtualMachine)):
+        return instance.name
+    if isinstance(instance, OciInstance):
+        return instance.display_name
     raise NotImplementedError()
 
 
-@get_name.register(dict)
-def _(instance: dict):
-    return get_tags(instance).get("Name")
-
-
-@get_name.register(compute_v1.Instance)
-def _(instance: compute_v1.Instance):
-    return instance.name
-
-
-@get_name.register(VirtualMachine)
-def _(instance: VirtualMachine):
-    return instance.name
-
-
-@singledispatch
 def get_target_ip(instance):
+    if isinstance(instance, dict):
+        return instance["PrivateIpAddress"]
+    if isinstance(instance, compute_v1.Instance):
+        return list(gce_private_addresses(instance))[0]
+    if isinstance(instance, VirtualMachine):
+        return AzureService().get_virtual_machine_ips(virtual_machine=instance).private_ip
+    if isinstance(instance, OciInstance):
+        return get_oci_instance_ips(instance)[1]
     raise NotImplementedError()
-
-
-@get_target_ip.register(dict)
-def _(instance: dict):
-    return instance["PrivateIpAddress"]
-
-
-@get_target_ip.register(compute_v1.Instance)
-def _(instance: compute_v1.Instance):
-    return list(gce_private_addresses(instance))[0]
-
-
-@get_target_ip.register(VirtualMachine)
-def _(instance: VirtualMachine):
-    return AzureService().get_virtual_machine_ips(virtual_machine=instance).private_ip
 
 
 def aws_find_bastion_for_instance(instance: dict) -> dict:
@@ -149,14 +122,22 @@ def azure_find_bastion_for_instance(instance: VirtualMachine) -> VirtualMachine:
     return bastions[0]
 
 
-def guess_username(instance: dict | compute_v1.Instance | VirtualMachine) -> str:
-    user_name = get_tags(instance).get("UserName")
+def oci_find_bastion_for_instance(instance: OciInstance) -> OciInstance:
+    tags = {"bastion": "true", "TestId": get_tags(instance).get("TestId")}
+    bastions = list_instances_oci(tags, running=True, verbose=False)
+    assert bastions, "No bastion found"
+    return bastions[0]
+
+
+def guess_username(instance: dict | compute_v1.Instance | VirtualMachine | OciInstance) -> str:
+    tags = get_tags(instance)
+    user_name = tags.get("UserName") or tags.get("ssh_user")  # OCI nodes carry `ssh_user`
     if isinstance(instance, compute_v1.Instance):
         user_name, _ = gce_get_user_and_ssh_keys(instance)
     if user_name:
         return user_name
 
-    node_type = get_tags(instance).get("NodeType")
+    node_type = tags.get("NodeType")
     node_type = node_type.lower() if node_type else node_type
     if node_type == "builder":
         return "jenkins"
@@ -173,6 +154,10 @@ def get_proxy_command(
         return gce_get_proxy_command(instance, strict_host_checking=strict_host_checking)
     elif isinstance(instance, VirtualMachine):
         return azure_get_proxy_command(
+            instance, force_use_public_ip=force_use_public_ip, strict_host_checking=strict_host_checking
+        )
+    elif isinstance(instance, OciInstance):
+        return oci_get_proxy_command(
             instance, force_use_public_ip=force_use_public_ip, strict_host_checking=strict_host_checking
         )
     else:
@@ -236,6 +221,23 @@ def azure_get_proxy_command(instance: VirtualMachine, force_use_public_ip: bool,
     return proxy_command, target_ip, target_username, target_key
 
 
+def oci_get_proxy_command(instance: OciInstance, force_use_public_ip: bool, strict_host_checking: bool):
+    target_key = f"~/.ssh/{get_tags(instance).get('ssh_key') or SSH_KEY_AWS_DEFAULT}"
+    target_username = guess_username(instance)
+    public_ip, private_ip = get_oci_instance_ips(instance)
+    if force_use_public_ip:
+        if not public_ip:
+            raise ValueError(f"OCI instance {instance.display_name} has no public IP, drop -P to go through the runner")
+        return "", public_ip, target_username, target_key
+    bastion = oci_find_bastion_for_instance(instance)
+    strict_host_check = "" if strict_host_checking else "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+    proxy_command = (
+        f'-o ProxyCommand="ssh {strict_host_check} -i {target_key} -W %h:%p '
+        f'{guess_username(bastion)}@{get_oci_instance_ips(bastion)[0]}"'
+    )
+    return proxy_command, private_ip, target_username, target_key
+
+
 def aws_get_proxy_command(
     instance: dict, force_use_public_ip: bool, strict_host_checking: bool = False
 ) -> [str, str, str]:
@@ -261,6 +263,11 @@ def aws_get_proxy_command(
     return proxy_command, target_ip, target_username, target_key
 
 
+def oci_choice(vm: OciInstance) -> Choice:
+    public_ip, private_ip = get_oci_instance_ips(vm)
+    return Choice(f"oci - {vm.display_name} - {public_ip} {private_ip} - {vm.availability_domain}", value=vm)
+
+
 def select_instance(region: str = None, **tags) -> dict | None:
     user = tags.get("user")
     test_id = tags.get("test_id")
@@ -278,10 +285,12 @@ def select_instance(region: str = None, **tags) -> dict | None:
 
     azure_vms = list_instances_azure(tags, running=True, verbose=False)
 
-    if len(aws_vms + gce_vms + azure_vms) == 1:
-        return (aws_vms + gce_vms + azure_vms)[0]
+    oci_vms = list_instances_oci(tags, running=True, verbose=False)
 
-    if not aws_vms and not gce_vms and not azure_vms:
+    if len(aws_vms + gce_vms + azure_vms + oci_vms) == 1:
+        return (aws_vms + gce_vms + azure_vms + oci_vms)[0]
+
+    if not aws_vms and not gce_vms and not azure_vms and not oci_vms:
         click.echo(click.style("Found no matching instances", fg="red"))
         return {}
     # create the question object
@@ -307,7 +316,8 @@ def select_instance(region: str = None, **tags) -> dict | None:
                 value=vm,
             )
             for vm in azure_vms
-        ],
+        ]
+        + [oci_choice(vm) for vm in oci_vms],
         show_selected=True,
     )
 
@@ -499,6 +509,11 @@ def tunnel(user, test_id, region, port, wait_for_port, node_name):
                 AzureService().get_virtual_machine_ips(virtual_machine=bastion).public_ip,
             )
             target_ip = get_target_ip(connect_vm)
+        elif isinstance(connect_vm, OciInstance):
+            target_key = f"~/.ssh/{get_tags(connect_vm).get('ssh_key') or SSH_KEY_AWS_DEFAULT}"
+            bastion = oci_find_bastion_for_instance(connect_vm)
+            bastion_username, bastion_ip = guess_username(bastion), get_oci_instance_ips(bastion)[0]
+            target_ip = get_target_ip(connect_vm)
         else:
             target_key = f"~/.ssh/{SSH_KEY_AWS_DEFAULT}"
             aws_region = AwsRegion(get_region(connect_vm))
@@ -638,44 +653,9 @@ def update_scylla_packages(test_id: str, backend: str, region: str, packages_loc
         sys.exit(1)
 
     cluster = ScyllaDBCluster(test_id, backend=backend)
-    cluster.init_nodes(instances)
+    cluster.init_nodes(
+        [(get_name(i), get_target_ip(i), guess_username(i)) for i in instances],
+        proxy=get_proxy_connect_info(instances[0]),
+    )
     cluster.params["update_db_packages"] = packages_location
     cluster.update_db_packages(cluster.nodes)
-
-
-class ScyllaDBCluster(BaseScyllaCluster, BaseCluster):
-    """
-    Simple composition of cluster classes to get access to update_db_packages
-    API of cluster objects
-    """
-
-    nodes: list[BaseNode]
-
-    def __init__(self, test_id, *args, **kwargs):
-        self.uuid = test_id
-        self.nodes = []
-        self.params = kwargs.get("params") or SCTConfiguration()
-        self.backend = kwargs.get("params", "aws")
-        self.log = logging.getLogger(self.__class__.__name__)
-        logging.getLogger("paramiko").setLevel(logging.WARNING)
-
-    @cached_property
-    def key_name(self):
-        key = SSH_KEY_AWS_DEFAULT if self.backend == "aws" else SSH_KEY_GCE_DEFAULT
-        return f"~/.ssh/{key}"
-
-    def init_nodes(self, instances):
-        proxy_host, proxy_user, proxy_key = get_proxy_connect_info(instances[0])
-        for instance in instances:
-            login_info = {
-                "hostname": get_target_ip(instance),
-                "user": guess_username(instance),
-                "key_file": self.key_name,
-            }
-            node = BaseNode(name=get_name(instance), parent_cluster=self, ssh_login_info=login_info)
-            node.set_seed_flag(True)
-            RemoteCmdRunnerBase.set_default_ssh_transport("fabric")
-            node.remoter = RemoteCmdRunnerBase.create_remoter(
-                **node.ssh_login_info, proxy_host=proxy_host, proxy_user=proxy_user, proxy_key=proxy_key
-            )
-            self.nodes.append(node)

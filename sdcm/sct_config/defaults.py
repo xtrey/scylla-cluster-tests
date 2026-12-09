@@ -50,6 +50,7 @@ AWS_SUPPORTED_REGIONS: list[str] = [
     "us-east-2",
     "eu-north-1",
     "eu-central-1",
+    "ca-central-1",
 ]
 
 # Maps each cloud backend to the SCT config field that holds its machine image.
@@ -277,11 +278,9 @@ STRESS_CMD_PARAMS: list = [
     "stress_cmd_complex_prepare",
     "prepare_write_stress",
     "stress_cmd_read_10m",
-    "stress_cmd_read_cl_one",
     "stress_cmd_complex_verify_read",
     "stress_cmd_complex_verify_more",
     "write_stress_during_entire_test",
-    "verify_data_after_entire_test",
     "stress_cmd_read_cl_quorum",
     "verify_stress_after_cluster_upgrade",
     "stress_before_upgrade",

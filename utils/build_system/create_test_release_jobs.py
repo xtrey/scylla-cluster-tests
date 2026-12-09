@@ -12,19 +12,19 @@
 # Copyright (c) 2021 ScyllaDB
 
 import contextlib
-import os
 import logging
-from pathlib import Path
+import os
 import re
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
 import jenkins
 import yaml
 
-from sdcm.wait import wait_for
-from sdcm.utils.common import get_sct_root_path
 from sdcm.keystore import KeyStore
+from sdcm.utils.common import get_sct_root_path
+from sdcm.wait import wait_for
 
 DIR_TEMPLATE = Path(__file__).parent.joinpath("folder-template.xml").read_text(encoding="utf-8")
 JOB_TEMPLATE = Path(__file__).parent.joinpath("template.xml").read_text(encoding="utf-8")
@@ -35,12 +35,14 @@ _TEST_CONFIG_LIST_RE = re.compile(r'test_config:\s*"""?\[([^\]]+)\]')
 
 
 class JenkinsPipelines:
-    def __init__(self, base_job_dir, sct_branch_name, sct_repo, username=None, password=None):
-        if not username and not password:
-            creds = KeyStore().get_json("jenkins.json")
-            username, password = creds.get("username"), creds.get("password")
+    def __init__(self, base_job_dir, sct_branch_name, sct_repo, username=None, password=None, client=None):
+        if client is None:
+            if not username and not password:
+                creds = KeyStore().get_json("jenkins.json")
+                username, password = creds.get("username"), creds.get("password")
+            client = jenkins.Jenkins("https://jenkins.scylladb.com", username=username, password=password)
 
-        self.jenkins = jenkins.Jenkins("https://jenkins.scylladb.com", username=username, password=password)
+        self.jenkins = client
         self.base_sct_dir = Path(__file__).parent.parent.parent
         self.base_job_dir = base_job_dir
         self.sct_branch_name = sct_branch_name
@@ -152,7 +154,7 @@ class JenkinsPipelines:
             self._log_jenkins_exception(ex)
 
     def build_job_and_wait_completion(self, name):
-        """start job first time
+        """Start job first time
 
         Need to start job first time
         so jenkins will read all job parameters

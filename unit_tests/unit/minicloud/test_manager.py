@@ -1,12 +1,22 @@
 """Tests for MinicloudManager lifecycle: start/stop/reuse, env overrides, region prep,
-gce-gap detection and the container death watch."""
+gce/azure gap detection and the container death watch.
+"""
 
 import os
+import stat
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from sdcm.utils.minicloud import MinicloudConfig, MinicloudManager
+from sdcm.utils.minicloud.azure import write_azure_env_file
+from sdcm.utils.minicloud.config import MinicloudConfig, MinicloudError
+from sdcm.utils.minicloud.endpoint import MINICLOUD_PORT
+from sdcm.utils.minicloud.manager import MinicloudManager, resolve_minicloud_sizing
+from sdcm.utils.minicloud.tls import build_ca_bundle, system_ca_bundle
+
+# the package conftest pins the lookup to None; this is the real one, taken before any test runs
+REAL_RUNNING_LIGHTWEIGHT_CMD = MinicloudManager.running_lightweight_cmd
 
 
 def test_start_runs_docker_container(tmp_path, monkeypatch):
@@ -37,7 +47,7 @@ def test_start_runs_docker_container(tmp_path, monkeypatch):
     assert "--name" in cmd
     assert "minicloud:test" in cmd
     assert "--port" in cmd
-    assert "5000" in cmd
+    assert str(MINICLOUD_PORT) in cmd
 
 
 def _started_docker_cmd(config) -> list[str]:
@@ -72,8 +82,26 @@ def test_start_passes_lightweight_vcpus(tmp_path):
     assert cmd[cmd.index("--lightweight-vcpus") + 1] == "2"
 
 
+def test_start_sizes_loader_and_monitor_by_node_type(tmp_path):
+    """Loader and monitor entries follow the db value in a fixed order; an empty role adds none."""
+    cmd = _started_docker_cmd(
+        MinicloudConfig.from_env(
+            params={
+                "cluster_backend": "aws",
+                "minicloud_state_dir": str(tmp_path),
+                "minicloud_lightweight_memory_loader": "2GiB",
+                "minicloud_lightweight_memory_monitor": "3GiB",
+                "minicloud_lightweight_vcpus_loader": 2,
+                "minicloud_lightweight_vcpus_monitor": "",
+            }
+        )
+    )
+    assert cmd[cmd.index("--lightweight-memory") + 1] == "4GiB,NodeType=loader=2GiB,NodeType=monitor=3GiB"
+    assert cmd[cmd.index("--lightweight-vcpus") + 1] == "1,NodeType=loader=2"
+
+
 def test_start_locks_guest_memory_by_default(tmp_path):
-    """minicloud locks guest RAM, and QEMU can only mlockall() with a memlock rlimit and IPC_LOCK."""
+    """Minicloud locks guest RAM, and QEMU can only mlockall() with a memlock rlimit and IPC_LOCK."""
     cmd = _started_docker_cmd(MinicloudConfig(state_dir=str(tmp_path), log_file=str(tmp_path / "minicloud.log")))
     assert cmd[cmd.index("--ulimit") + 1] == "memlock=-1:-1"
     assert "IPC_LOCK" in cmd
@@ -97,9 +125,15 @@ def test_start_without_guest_locking_runs_container_as_before(tmp_path, containe
     assert ("--memory" in cmd) == bool(container_memory)
 
 
+def test_start_passes_intercept_s3(tmp_path):
+    cmd = _started_docker_cmd(MinicloudConfig(state_dir=str(tmp_path), log_file=str(tmp_path / "minicloud.log")))
+    assert "--intercept-s3" in cmd
+
+
 def test_start_sizes_container_to_host_memory_by_default(tmp_path):
     """Unset caps keep the container bounded only by the host, but still without swap:
-    docker needs --memory alongside --memory-swap, so the host's total RAM stands in."""
+    docker needs --memory alongside --memory-swap, so the host's total RAM stands in.
+    """
     with patch.object(MinicloudManager, "_container_memory_gib", return_value=62.5):
         cmd = _started_docker_cmd(MinicloudConfig(state_dir=str(tmp_path), log_file=str(tmp_path / "minicloud.log")))
     assert cmd[cmd.index("--memory") + 1] == "62.5g"
@@ -129,7 +163,7 @@ def test_container_memory_gib_unset_without_guest_locking(tmp_path):
 
 
 def test_start_applies_container_limits(tmp_path):
-    """docker --memory speaks b/k/m/g, so the GiB config form has to be converted."""
+    """Docker --memory speaks b/k/m/g, so the GiB config form has to be converted."""
     cmd = _started_docker_cmd(
         MinicloudConfig(
             state_dir=str(tmp_path),
@@ -153,6 +187,20 @@ def test_start_uses_configured_container_name(tmp_path):
         )
     )
     assert cmd[cmd.index("--name") + 1] == "minicloud-second"
+
+
+def test_start_passes_azure_credentials_by_env_file(tmp_path):
+    cfg = MinicloudConfig(state_dir=str(tmp_path), backend="azure", azure_subscription_id="real-sub")
+    with (
+        patch("sdcm.utils.minicloud.manager.setup_azure_credentials"),
+        patch("sdcm.utils.minicloud.manager.MinicloudManager._wait_for_azure_tls"),
+    ):
+        cmd = _started_docker_cmd(cfg)
+    assert cmd[cmd.index("--env-file") + 1] == str(tmp_path / "azure-credentials.env")
+    assert not any(arg.startswith("AZURE_") for arg in cmd)
+    assert cmd[cmd.index("--azure-subscription") + 1] == "real-sub"
+    assert cmd[cmd.index("--azure-scratch-resource-group") + 1] == "sct-minicloud-scratch"
+    assert cmd[cmd.index("--tls-port") + 1] == "5443"
 
 
 def test_start_reuses_healthy_endpoint(tmp_path):
@@ -199,6 +247,20 @@ def test_container_gce_gaps_none_when_fully_configured(tmp_path):
         ],
     ):
         assert manager._container_gce_gaps() == []
+
+
+@pytest.mark.parametrize(
+    "env, cmd, gaps",
+    [
+        (["AWS_REGION=eu-west-1"], ["--port", "5000"], ["no AZURE_CLIENT_ID", "no --azure-subscription"]),
+        (["AZURE_CLIENT_ID=client"], ["--port", "5000", "--azure-subscription", "sub"], []),
+    ],
+)
+def test_container_azure_gaps(tmp_path, env, cmd, gaps):
+    """A healthy container started without the Azure identity cannot download Azure guest images."""
+    manager = MinicloudManager(config=MinicloudConfig(state_dir=str(tmp_path)))
+    with patch.object(MinicloudManager, "_inspect_container", side_effect=[env, cmd]):
+        assert manager._container_azure_gaps() == gaps
 
 
 def test_start_restarts_gce_container_with_gaps(tmp_path, monkeypatch):
@@ -256,6 +318,7 @@ RUNNING_DEFAULT_SIZING_CMD = [
     "4GiB",
     "--lightweight-vcpus",
     "1",
+    "--intercept-s3",
     "--lock-guest-memory",
 ]
 
@@ -346,6 +409,22 @@ def test_container_sizing_gaps_detects_changed_guest_sizing(tmp_path):
         assert manager._container_sizing_gaps() == [
             "--lightweight-memory is 4GiB, this run wants 8GiB",
             "--lightweight-vcpus is 1, this run wants 2",
+        ]
+
+
+def test_container_sizing_gaps_detects_changed_role_sizing(tmp_path):
+    """A container started with one size for every guest must not serve a run that sizes roles."""
+    manager = MinicloudManager(config=MinicloudConfig(state_dir=str(tmp_path), lightweight_memory_loader="2GiB"))
+    with (
+        _host_memory_stub(),
+        patch.object(
+            MinicloudManager,
+            "_inspect_container",
+            side_effect=_inspect_stub(RUNNING_DEFAULT_SIZING_CMD, memory=int(HOST_MEMORY_GIB * 1024**3)),
+        ),
+    ):
+        assert manager._container_sizing_gaps() == [
+            "--lightweight-memory is 4GiB, this run wants 4GiB,NodeType=loader=2GiB",
         ]
 
 
@@ -634,7 +713,8 @@ def test_is_running_false_when_container_not_running(tmp_path):
 
 def test_death_watch_reports_even_with_keep_alive(tmp_path):
     """keep_alive controls teardown, not death reporting — CI (which always sets it) is
-    exactly where a mid-test container death must still produce the event."""
+    exactly where a mid-test container death must still produce the event.
+    """
     config = MinicloudConfig(state_dir=str(tmp_path), log_file=str(tmp_path / "minicloud.log"))
     manager = MinicloudManager(config=config)
     manager.keep_alive = True
@@ -661,3 +741,65 @@ def test_death_watch_silent_when_we_stopped_it(tmp_path):
     with patch("sdcm.utils.minicloud.manager.TestFrameworkEvent") as mock_event:
         manager._watch_container_death(log_process)
     mock_event.assert_not_called()
+
+
+def test_build_ca_bundle_concatenates_system_store_and_minicloud_cert(tmp_path, monkeypatch):
+    system = tmp_path / "system.pem"
+    system.write_text("SYSTEM\n")
+    monkeypatch.setenv("SSL_CERT_FILE", str(system))
+    cfg = MinicloudConfig(state_dir=str(tmp_path))
+    (tmp_path / "tls").mkdir()
+    (tmp_path / "tls" / "cert.pem").write_text("MINICLOUD\n")
+
+    path = build_ca_bundle(cfg)
+    assert path == str(tmp_path / "sct-ca-bundle.pem")
+    assert Path(path).read_text() == "SYSTEM\n\nMINICLOUD\n"
+    assert stat.S_IMODE(Path(path).stat().st_mode) == 0o644
+    assert sorted(os.listdir(tmp_path)) == ["sct-ca-bundle.pem", "system.pem", "tls"]
+
+
+def test_system_ca_bundle_skips_the_minicloud_bundle(tmp_path, monkeypatch):
+    """A REQUESTS_CA_BUNDLE left pointing at our bundle must not be nested into the next one."""
+    own_bundle = tmp_path / "sct-ca-bundle.pem"
+    own_bundle.write_text("OWN\n")
+    corp_bundle = tmp_path / "corp-ca.pem"
+    corp_bundle.write_text("CORP\n")
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(own_bundle))
+    assert system_ca_bundle() != str(own_bundle)
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(corp_bundle))
+    assert system_ca_bundle() == str(corp_bundle)
+
+
+def test_write_azure_env_file_is_private_and_complete(tmp_path):
+    path = tmp_path / "azure-credentials.env"
+    write_azure_env_file(str(path), {"tenant_id": "t", "client_id": "c", "client_secret": "s", "subscription_id": "x"})
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert path.read_text() == "AZURE_TENANT_ID=t\nAZURE_CLIENT_ID=c\nAZURE_CLIENT_SECRET=s\n"
+
+
+def test_start_refuses_unresolved_auto(tmp_path):
+    manager = MinicloudManager(config=MinicloudConfig(state_dir=str(tmp_path), unresolved_auto=True))
+    with pytest.raises(MinicloudError, match="auto"):
+        manager.start()
+
+
+def test_resolve_minicloud_sizing_does_nothing_without_auto():
+    with patch.object(MinicloudManager, "is_endpoint_healthy") as healthy:
+        assert (
+            resolve_minicloud_sizing({"minicloud_lightweight_memory": "4GiB", "minicloud_lightweight_vcpus": 2})
+            is False
+        )
+    healthy.assert_not_called()
+
+
+def test_running_lightweight_cmd_follows_the_container_not_the_health_probe(tmp_path):
+    # a busy minicloud that misses a health probe must still be adopted, not re-derived
+    manager = MinicloudManager(config=MinicloudConfig(state_dir=str(tmp_path)))
+    cmd = ["--lightweight", "--lightweight-memory", "4GiB", "--lightweight-vcpus", "2"]
+    with (
+        patch.object(MinicloudManager, "is_endpoint_healthy", return_value=False),
+        patch.object(MinicloudManager, "_inspect_container", side_effect=[True, cmd]),
+    ):
+        assert REAL_RUNNING_LIGHTWEIGHT_CMD(manager) == cmd

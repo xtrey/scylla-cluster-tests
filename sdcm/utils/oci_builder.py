@@ -14,15 +14,16 @@
 import json
 import logging
 from functools import cached_property
-from typing import Optional
-from string import Template
 from pathlib import Path
+from string import Template
+from typing import Optional
 
 import click
 import requests
 
 from sdcm.keystore import KeyStore
-from sdcm.sct_runner import OciSctRunner
+from sdcm.sct_runner import BUILDER_KEEP_HOURS, OciSctRunner
+from sdcm.utils.builder_access import get_builder_ssh_sources
 from sdcm.utils.oci_region import OciRegion
 from sdcm.utils.sct_cmd_helpers import get_all_regions
 
@@ -44,7 +45,7 @@ class OciBuilder:
     NUM_OCPUS = 2
     MEMORY_GB = 16
     NUM_EXECUTORS = 1
-    VERSION = "v2"
+    VERSION = "v6"
 
     def __init__(
         self,
@@ -102,13 +103,13 @@ class OciBuilder:
         _ = self.region.vcn
         _ = self.region.internet_gateway
 
-        # Get or create subnet
-        subnet = self.region.subnet(public=True)
+        self.region.ensure_builder_security_list(get_builder_ssh_sources())
+        subnet = self.region.subnet(public=True, builder=True)
         if not subnet:
-            click.secho(f"{self.region.region_name}: creating a public subnet")
-            subnet = self.region.create_subnet(public=True)
+            click.secho(f"{self.region.region_name}: creating the builder subnet")
+            subnet = self.region.create_subnet(public=True, builder=True)
         if not subnet:
-            raise ValueError(f"Unable to create or find a public subnet in {self.region.region_name}")
+            raise ValueError(f"Unable to create or find the builder subnet in {self.region.region_name}")
 
         return {
             "image_id": image_id,
@@ -265,6 +266,7 @@ class OciBuilder:
             memory_gb=self.params.get("oci_memory_gb", self.MEMORY_GB),
             jenkins_labels=self.jenkins_labels,
             credentials_id=credentials_id,
+            keep_hours=BUILDER_KEEP_HOURS,
         )
 
         try:
@@ -275,10 +277,14 @@ class OciBuilder:
                 timeout=30,
             )
             response.raise_for_status()
+            # The script console answers 200 even when the script throws; the error is in the body.
+            if "OCI cloud configured programmatically" not in response.text:
+                raise RuntimeError(f"Jenkins script console failed to configure {self.name}:\n{response.text}")
 
         except requests.RequestException as e:
             click.secho(
-                f"Error adding cloud configuration to Jenkins: {e}\n{response.text}",
+                # e.response is None when the request itself failed (connection, timeout)
+                f"Error adding cloud configuration to Jenkins: {e}\n{getattr(e.response, 'text', '')}",
                 fg="red",
                 err=True,
             )
@@ -324,8 +330,8 @@ class OciBuilder:
         Args:
             regions: List of region names to configure. If None, uses all supported OCI regions.
         """
-
         regions = regions or get_all_regions(cloud_provider="oci")
+        failed = []
         for region_name in regions:
             try:
                 click.secho(f"\nConfiguring OCI builder in region: {region_name}", fg="cyan")
@@ -341,8 +347,10 @@ class OciBuilder:
                     err=True,
                 )
                 LOGGER.exception(f"Exception configuring OCI builder in {region_name}")
-                # Continue with next region instead of failing completely
-                continue
+                # Continue with the next region, and fail once all were tried
+                failed.append(region_name)
+        if failed:
+            raise RuntimeError(f"Failed to configure OCI builders in: {', '.join(failed)}")
 
     @staticmethod
     def validate_jenkins_connectivity(jenkins_info: dict) -> bool:

@@ -26,14 +26,15 @@ import pytest
 from sdcm.keystore import SSHKey
 from sdcm.provision.gce.instance_provider import VirtualMachineProvider, build_scheduling
 from sdcm.provision.provisioner import (
+    InstanceConfigurationError,
     InstanceDefinition,
+    InstanceNameTakenError,
     OperationPreemptedError,
     PricingModel,
     ProvisionError,
     ZoneResourcesExhaustedError,
 )
-from sdcm.sct_provision.instances_provider import provision_instances_with_fallback
-
+from sdcm.sct_provision.instances_provider import provision_instances_with_fallback, provision_with_retry
 
 FAKE_SSH_KEY = SSHKey(name="test_key", public_key=b"ssh-rsa AAAA fake\n", private_key=b"fake-private\n")
 
@@ -73,12 +74,17 @@ def test_spot_pricing_sets_the_spot_provisioning_model(instance_type):
 
 
 @pytest.mark.parametrize("pricing_model", [PricingModel.SPOT, PricingModel.ON_DEMAND], ids=["spot", "on-demand"])
-def test_bundled_local_ssd_family_is_never_requested_as_spot(pricing_model):
-    """z3 has no spot form: GCE rejects the insert with "OnHostMaintenance must be set to MIGRATE".
+@pytest.mark.parametrize(
+    "instance_type",
+    ["z3-highmem-8-highlssd", "z3-highmem-88", "z4d-highmem-16-highlssd", "z4d-highmem-16-standardlssd"],
+)
+def test_bundled_local_ssd_family_is_never_requested_as_spot(instance_type, pricing_model):
+    """z3 and z4d have no spot form: GCE rejects the insert with "OnHostMaintenance must be set to MIGRATE"
+    (z3), or "Scheduling must have onHostMaintenance be one of the following valid types: [MIGRATE]" (z4d).
 
     Asking for it anyway fails provisioning outright, so a spot request is served on-demand instead.
     """
-    scheduling = build_scheduling("z3-highmem-8-highlssd", pricing_model)
+    scheduling = build_scheduling(instance_type, pricing_model)
 
     assert scheduling.on_host_maintenance == "MIGRATE"
     assert not scheduling.provisioning_model
@@ -147,6 +153,24 @@ def test_preempted_spot_is_reprovisioned_on_demand():
     # for spot again, or a definition missing from the provisioner cache is re-created at the very
     # pricing that just failed.
     assert calls == [PricingModel.SPOT, PricingModel.ON_DEMAND, PricingModel.ON_DEMAND]
+
+
+def test_failed_on_demand_fallback_does_not_chain_the_preemption():
+    """`spot-retry-decision` reads `OperationPreemptedError` in the failure text as a spot reclaim."""
+
+    def create(**kwargs):
+        if kwargs.get("pricing_model") is PricingModel.SPOT:
+            raise OperationPreemptedError("Instance failed to start due to preemption.")
+        raise InstanceConfigurationError("quota exceeded")
+
+    with pytest.raises(InstanceConfigurationError) as error:
+        provision_instances_with_fallback(
+            _provisioner(create_side_effect=create),
+            definitions=[MagicMock(use_public_ip=True)],
+            pricing_model=PricingModel.SPOT,
+            fallback_on_demand=True,
+        )
+    assert error.value.__context__ is None
 
 
 def test_preemption_is_raised_when_fallback_is_disabled():
@@ -290,7 +314,7 @@ def test_preemption_mid_batch_drains_the_operations_still_in_flight(vm_provider)
     definitions = [_definition(name=f"node-{index}") for index in range(1, 4)]
     operations = [MagicMock() for _ in definitions]
 
-    def wait(operation, _description):
+    def wait(operation, _description, **_):
         if operation is operations[1]:
             raise PREEMPTION_ERROR
 
@@ -307,6 +331,46 @@ def test_preemption_mid_batch_drains_the_operations_still_in_flight(vm_provider)
     assert sorted(vm_provider._cache) == ["node-1", "node-3"]
 
 
+def test_zone_exhaustion_mid_batch_drains_the_operations_still_in_flight(vm_provider):
+    """SCT-1551: the zone fallback deletes this zone's VMs and recreates the same names elsewhere.
+
+    A delete sent while an insert still runs queues behind it and can outlive its wait, so the next
+    zone's insert of that name gets AlreadyExists. The inserts must be resolved before the raise.
+    """
+    definitions = [_definition(name=f"node-{index}") for index in range(1, 4)]
+    operations = [MagicMock() for _ in definitions]
+
+    def wait(operation, _description, **_):
+        if operation is operations[0]:
+            raise google.api_core.exceptions.BadRequest("ZONE_RESOURCE_POOL_EXHAUSTED")
+
+    with (
+        patch.object(vm_provider, "_build_and_insert_instance", side_effect=operations),
+        patch("sdcm.provision.gce.instance_provider.wait_for_extended_operation", side_effect=wait) as waited,
+        patch.object(vm_provider, "delete"),
+    ):
+        with pytest.raises(ZoneResourcesExhaustedError):
+            vm_provider.get_or_create(definitions=definitions, pricing_model=PricingModel.ON_DEMAND)
+
+    # node-2 and node-3 came up after the abort, so the zone cleanup deletes them with no insert in the way.
+    assert [call.args[0] for call in waited.call_args_list] == operations
+    assert sorted(vm_provider._cache) == ["node-2", "node-3"]
+
+
+def test_taken_instance_name_is_not_retried(vm_provider, monkeypatch):
+    """SCT-1551: a VM left in another zone holds the name; retrying it 5 s later can only get 409 again."""
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    taken = google.api_core.exceptions.Conflict("The resource 'node-1' already exists")
+    provisioner = MagicMock()
+    provisioner.get_or_create_instances.side_effect = vm_provider.get_or_create
+
+    with patch.object(vm_provider, "_build_and_insert_instance", side_effect=taken):
+        with pytest.raises(InstanceNameTakenError):
+            provision_with_retry(provisioner, definitions=[_definition()], pricing_model=PricingModel.ON_DEMAND)
+
+    assert provisioner.get_or_create_instances.call_count == 1
+
+
 @pytest.mark.parametrize("drain_error", [TimeoutError("timed out"), RuntimeError("operation failed")])
 def test_drain_errors_do_not_mask_the_preemption(vm_provider, drain_error):
     """`wait_for_extended_operation` can also raise TimeoutError/RuntimeError; the drain must swallow those.
@@ -316,7 +380,7 @@ def test_drain_errors_do_not_mask_the_preemption(vm_provider, drain_error):
     definitions = [_definition(name=f"node-{index}") for index in range(1, 3)]
     operations = [MagicMock() for _ in definitions]
 
-    def wait(operation, _description):
+    def wait(operation, _description, **_):
         if operation is operations[0]:
             raise PREEMPTION_ERROR
         raise drain_error
@@ -324,11 +388,11 @@ def test_drain_errors_do_not_mask_the_preemption(vm_provider, drain_error):
     with (
         patch.object(vm_provider, "_build_and_insert_instance", side_effect=operations),
         patch("sdcm.provision.gce.instance_provider.wait_for_extended_operation", side_effect=wait),
-        patch.object(vm_provider, "delete") as deleted,
+        patch.object(vm_provider, "_release_instance_name") as released,
     ):
         with pytest.raises(OperationPreemptedError):
             vm_provider.get_or_create(definitions=definitions, pricing_model=PricingModel.SPOT)
 
     # node-2 never came up, so its name is freed for the on-demand retry.
-    deleted.assert_any_call("node-2", wait=True)
+    released.assert_any_call("node-2", operations[1])
     assert "node-2" not in vm_provider._cache

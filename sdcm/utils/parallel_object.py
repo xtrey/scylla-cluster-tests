@@ -3,17 +3,16 @@ from __future__ import absolute_import, annotations
 import logging
 import threading
 import traceback
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from functools import wraps
-from typing import Iterable, Callable, List
+from typing import Callable, Iterable, List
 
 LOGGER = logging.getLogger("utils")
 
 
 class ParallelObject:
-    """
-    Run function in with supplied args in parallel using thread.
-    """
+    """Run function in with supplied args in parallel using thread."""
 
     def __init__(self, objects: Iterable, timeout: int = 6, num_workers: int = None, disable_logging: bool = False):
         """Constructor for ParallelObject
@@ -26,7 +25,11 @@ class ParallelObject:
                 if item in object is any other type, will be passed to disrupt_func as is.
                 if function accept list as parameter, the item shuld be list of list item = [[]]
 
-        :param timeout: global timeout for running all
+        :param timeout: seconds to wait for each object's result. The waits run one after another,
+                from the moment the previous result was collected, so the whole run can take
+                longer than `timeout`, and longer still when objects queue for one of
+                `num_workers`. After the first timeout the remaining objects are not waited for:
+                the queued ones are cancelled, and the running ones go on in the background.
         :param num_workers: num of parallel threads, defaults to None
         :param disable_logging: disable logging for running disrupt_func, defaults to False
         """
@@ -146,7 +149,6 @@ class ParallelObject:
         - timeout is set and timeout was reached
 
         Example:
-
         Given:
         tasks = {
             "trigger": partial(time.sleep, 10))

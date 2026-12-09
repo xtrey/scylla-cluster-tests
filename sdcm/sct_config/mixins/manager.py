@@ -14,10 +14,10 @@
 """Scylla Manager configuration options."""
 
 from typing import ClassVar
-from typing_extensions import Annotated
 
 from pydantic import BaseModel
 from pydantic.functional_validators import BeforeValidator
+from typing_extensions import Annotated
 
 from sdcm.mgmt.common import AgentBackupParameters
 from sdcm.sct_config.types import Boolean, DictOrStr, SctField, String, StringOrList, dict_or_str
@@ -40,9 +40,6 @@ class ManagerConfigMixin(BaseModel):
     backup_bucket_location: StringOrList = SctField(
         description="the bucket name to be used for backup (e.g., 'manager-backup-tests')",
     )
-    backup_bucket_region: String = SctField(
-        description="the AWS region of a bucket to be used for backup (e.g., 'eu-west-1')",
-    )
     manager_backup_restore_method: String = SctField(
         description="The object storage transfer method to use by Scylla Manager in backup or restore. Supported methods: native, rclone, auto.",
     )
@@ -59,6 +56,12 @@ class ManagerConfigMixin(BaseModel):
     )
     mgmt_agent_backup_config: Annotated[AgentBackupParameters | None, BeforeValidator(dict_or_str)] = SctField(
         description="Manager agent backup general configuration: checkers, transfers, low_level_retries. For example, {'checkers': 100, 'transfers': 2, 'low_level_retries': 20}",
+    )
+    mgmt_backup_keyspaces: StringOrList = SctField(
+        description="""Keyspaces and tables to back up by the Scylla Manager backup nemeses, as patterns of
+                       the '--keyspace' option of 'sctool backup', e.g. 'keyspace1.standard1'.
+                       When not set, 'MgmtBackup' backs up all the keyspaces,
+                       and 'MgmtBackupSpecificKeyspaces' all the test keyspaces.""",
     )
     mgmt_docker_image: String = SctField(
         description="Scylla manager docker image, i.e. 'scylladb/scylla-manager:2.2.1'",

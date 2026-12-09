@@ -11,24 +11,26 @@
 #
 # Copyright (c) 2020 ScyllaDB
 
-import re
+import hashlib
 import logging
+import re
 from functools import partial
-from typing import Type, List, Tuple, Generic, Optional, NamedTuple, Pattern, Callable, Match
+from typing import Callable, Generic, List, Match, NamedTuple, Optional, Pattern, Tuple, Type
 
-from sdcm.sct_events import Severity, SctEventProtocol
-from sdcm.sct_events.base import SctEvent, LogEvent, LogEventProtocol, T_log_event, InformationalEvent, EventPeriod
-
-from sdcm.sct_events.continuous_event import ContinuousEventsRegistry, ContinuousEvent
+from sdcm.sct_events import SctEventProtocol, Severity
+from sdcm.sct_events.base import EventPeriod, InformationalEvent, LogEvent, LogEventProtocol, SctEvent, T_log_event
+from sdcm.sct_events.continuous_event import ContinuousEvent, ContinuousEventsRegistry
 from sdcm.sct_events.system import TestFrameworkEvent
 
 TOLERABLE_REACTOR_STALL: int = 500  # ms
+TOLERABLE_TOPOLOGY_BARRIER_STALL: int = 10  # s
 
 LOGGER = logging.getLogger(__name__)
 
 
 class DatabaseLogEvent(LogEvent, abstract=True):
     OVERSIZED_ALLOCATION: Type[LogEventProtocol]
+    TOPOLOGY_BARRIER_STALL: Type[LogEventProtocol]
     WARNING: Type[LogEventProtocol]
     INFO: Type[LogEventProtocol]
     NO_SPACE_ERROR: Type[LogEventProtocol]
@@ -48,6 +50,7 @@ class DatabaseLogEvent(LogEvent, abstract=True):
     FILESYSTEM_ERROR: Type[LogEventProtocol]
     STACKTRACE: Type[LogEventProtocol]
     RAFT_TRANSFER_SNAPSHOT_ERROR: Type[LogEventProtocol]
+    RAFT_TRANSFER_SNAPSHOT_NOT_IMPLEMENTED: Type[LogEventProtocol]
     RAFT_TOPOLOGY_SENDING_ERROR: Type[LogEventProtocol]
     DISK_ERROR: Type[LogEventProtocol]
     COMPACTION_STOPPED: Type[LogEventProtocol]
@@ -73,6 +76,20 @@ class DatabaseLogEvent(LogEvent, abstract=True):
 MILLI_RE = re.compile(r"(\d+) ms")
 
 
+class BacktraceAggregationMixin(Generic[T_log_event]):
+    """Aggregate LogEvents in Argus by a hash of their decoded backtrace (raw when undecoded).
+
+    Equal backtraces share one id. Typing `self` as a `LogEvent` ties the mixin to the `backtrace` and
+    `raw_backtrace` attributes that `LogEvent.__init__` sets.
+    """
+
+    def argus_aggregation_id(self: T_log_event) -> str:
+        backtrace = self.backtrace or self.raw_backtrace
+        if not backtrace:
+            return super().argus_aggregation_id()
+        return hashlib.sha256(backtrace.encode()).hexdigest()
+
+
 class ReactorStalledMixin(Generic[T_log_event]):
     tolerable_reactor_stall: int = TOLERABLE_REACTOR_STALL
 
@@ -89,9 +106,38 @@ class ReactorStalledMixin(Generic[T_log_event]):
         return super().add_info(node=node, line=line, line_number=line_number)
 
 
+HELD_SECONDS_RE = re.compile(r"held for (\d+(?:\.\d+)?) \[s\]")
+
+
+class TopologyBarrierStallMixin(BacktraceAggregationMixin, Generic[T_log_event]):
+    tolerable_topology_barrier_stall: int = TOLERABLE_TOPOLOGY_BARRIER_STALL
+
+    def add_info(self: T_log_event, node, line: str, line_number: int) -> T_log_event:
+        try:
+            # Dynamically handle topology barrier stall severity by hold time.
+            if float(HELD_SECONDS_RE.findall(line)[0]) >= self.tolerable_topology_barrier_stall:
+                self.severity = Severity.ERROR
+        except (
+            ValueError,
+            IndexError,
+        ):
+            LOGGER.warning("failed to read TOPOLOGY_BARRIER_STALL line=[%s] ", line)
+        return super().add_info(node=node, line=line, line_number=line_number)
+
+
 # cause this is warning level, it's need to be before WARNING being suppressed
 DatabaseLogEvent.add_subevent_type(
-    "OVERSIZED_ALLOCATION", severity=Severity.ERROR, regex="seastar_memory - oversized allocation:"
+    "OVERSIZED_ALLOCATION",
+    mixin=BacktraceAggregationMixin,
+    severity=Severity.ERROR,
+    regex="seastar_memory - oversized allocation:",
+)
+# cause this is warning level, it's need to be before WARNING being suppressed
+DatabaseLogEvent.add_subevent_type(
+    "TOPOLOGY_BARRIER_STALL",
+    mixin=TopologyBarrierStallMixin,
+    severity=Severity.WARNING,
+    regex=r"token_metadata - topology version \d+ held for",
 )
 DatabaseLogEvent.add_subevent_type(
     "WARNING", severity=Severity.SUPPRESS, regex=r"(^WARN(ING)?|!\s*?WARN(ING)?).*\[shard.*\]"
@@ -120,10 +166,12 @@ DatabaseLogEvent.add_subevent_type(
 # it before DATABASE_ERROR. Message example:
 # storage_proxy - Failed to apply mutation from 10.0.2.108#8: exceptions::mutation_write_timeout_exception
 # (Operation timed out for system.paxos - received only 0 responses from 1 CL=ONE.)
+# Match the exception only when its message follows it, so C++ type names in the frames of a decoded task
+# backtrace (e.g. "utils::exception_container<exceptions::mutation_write_timeout_exception, ...>") don't match.
 DatabaseLogEvent.add_subevent_type(
     "SYSTEM_PAXOS_TIMEOUT",
     severity=Severity.WARNING,
-    regex="(mutation_write_|Operation timed out for system.paxos|Operation failed for system.paxos)",
+    regex=r"(mutation_write_\w+ \(|Operation timed out for system.paxos|Operation failed for system.paxos)",
 )
 DatabaseLogEvent.add_subevent_type(
     "SERVICE_LEVEL_CONTROLLER",
@@ -168,6 +216,17 @@ DatabaseLogEvent.add_subevent_type(
     severity=Severity.WARNING,
     regex=r"raft - \[[\w-]*\] Transferring snapshot to [\w-]* "
     r"failed with: seastar::rpc::remote_verb_error \(connection is closed\)",
+)
+# SCYLLADB-2565: the raft groups of strongly consistent tablets cannot transfer a snapshot yet, and a stuck
+# migration retries it in a tight loop, hundreds of thousands of lines an hour. As events they put the event
+# pipeline up to two hours behind and, echoed to the console, fill the Jenkins builder's disk quota, so no event
+# is made.
+# The node's own log keeps the lines.
+DatabaseLogEvent.add_subevent_type(
+    "RAFT_TRANSFER_SNAPSHOT_NOT_IMPLEMENTED",
+    severity=Severity.SUPPRESS,
+    regex=r"raft - \[[\w-]*\] Transferring snapshot to [\w-]* "
+    r"failed with: std::runtime_error \(transfer_snapshot\(\) not implemented\)",
 )
 
 # scylladb/scylladb#22980
@@ -218,8 +277,8 @@ DatabaseLogEvent.add_subevent_type("TABLET_MERGE", severity=Severity.DEBUG, rege
 
 # Matching precedence: DbLogReader stops at the first pattern that matches a line.
 # The list is partitioned by log level:
-#   1. WARN-level handling: OVERSIZED_ALLOCATION is the one WARN-level line we do want as ERROR, so it goes
-#      before WARNING suppresses the rest.
+#   1. WARN-level handling: OVERSIZED_ALLOCATION and TOPOLOGY_BARRIER_STALL are the WARN-level lines we do want
+#      as ERROR, so they go before WARNING suppresses the rest.
 #   2. Every WARNING/NORMAL/DEBUG subevent. These may legitimately match INFO-level lines (GATE_CLOSED,
 #      COMPACTION_STOPPED, TABLET_*, ...) and must keep their classification, so they come before INFO.
 #      REACTOR_STALLED belongs here too: it is DEBUG by default and escalates itself to ERROR for long stalls.
@@ -230,6 +289,7 @@ DatabaseLogEvent.add_subevent_type("TABLET_MERGE", severity=Severity.DEBUG, rege
 SYSTEM_ERROR_EVENTS = (
     # 1. WARN-level
     DatabaseLogEvent.OVERSIZED_ALLOCATION(),
+    DatabaseLogEvent.TOPOLOGY_BARRIER_STALL(),
     DatabaseLogEvent.WARNING(),
     # 2. WARNING/NORMAL/DEBUG
     DatabaseLogEvent.UNKNOWN_VERB(),
@@ -244,6 +304,7 @@ SYSTEM_ERROR_EVENTS = (
     DatabaseLogEvent.COMPACTION_STOPPED(),
     DatabaseLogEvent.DIRECTORY_NOT_EMPTY(),
     DatabaseLogEvent.RAFT_TRANSFER_SNAPSHOT_ERROR(),
+    DatabaseLogEvent.RAFT_TRANSFER_SNAPSHOT_NOT_IMPLEMENTED(),
     # REACTOR_STALLED must be above BACKTRACE as it has "Backtrace" in its message
     DatabaseLogEvent.REACTOR_STALLED(),
     DatabaseLogEvent.KERNEL_CALLSTACK(),
@@ -274,6 +335,21 @@ SYSTEM_ERROR_EVENTS = (
 SYSTEM_ERROR_EVENTS_PATTERNS: List[Tuple[re.Pattern, LogEventProtocol]] = [
     (re.compile(event.regex, re.IGNORECASE), event) for event in SYSTEM_ERROR_EVENTS
 ]
+
+
+def get_system_error_events_patterns(topology_barrier_stall_events: bool) -> List[Tuple[re.Pattern, LogEventProtocol]]:
+    """Return the system error patterns, omitting TOPOLOGY_BARRIER_STALL unless it is enabled.
+
+    A line whose pattern is omitted falls through to the generic WARNING rule and is suppressed.
+    """
+    if topology_barrier_stall_events:
+        return SYSTEM_ERROR_EVENTS_PATTERNS
+    return [
+        (pattern, event)
+        for pattern, event in SYSTEM_ERROR_EVENTS_PATTERNS
+        if event.type != DatabaseLogEvent.TOPOLOGY_BARRIER_STALL.type
+    ]
+
 
 # BACKTRACE_RE should match those:
 # 2022-03-05T08:33:48+00:00 rolling-*-0-1 !    INFO |   /opt/scylladb/libreloc/libc.so.6+0x35a15

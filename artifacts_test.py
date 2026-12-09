@@ -11,25 +11,27 @@
 #
 # Copyright (c) 2020 ScyllaDB
 import datetime
+import json
 import pprint
 import re
 from contextlib import contextmanager
 from functools import cached_property
-import json
 from typing import Iterator
 from unittest import SkipTest
 
-import yaml
 import requests
+import yaml
 
 from sdcm.argus_results import send_iotune_results_to_argus
-from sdcm.sct_events import Severity
 from sdcm.provision.helpers.certificate import c_s_transport_str
+from sdcm.sct_events import Severity
 from sdcm.sct_events.system import TestFrameworkEvent
 from sdcm.tester import ClusterTester
 from sdcm.utils.adaptive_timeouts import NodeLoadInfoServices
 from sdcm.utils.common import get_latest_scylla_release
+from sdcm.utils.gce_machine_types import bundles_local_ssds
 from sdcm.utils.issues import SkipPerIssues
+from sdcm.utils.minicloud.endpoint import is_minicloud_active
 from sdcm.utils.perftune_validator import PerftuneOutputChecker
 from sdcm.utils.validators.iotune import IOTuneValidator
 from utils.scylla_doctor import ScyllaDoctor
@@ -275,7 +277,15 @@ class ArtifactsTest(ClusterTester):
                         self.skipTest(
                             f"{self.node.db_node_instance_type} is not a supported instance - skipping this test."
                         )
-                    validator = IOTuneValidator(self.node)
+                    if is_minicloud_active(self.params):
+                        self.skipTest("minicloud guests have a virtual data disk - skipping this test.")
+                    if (
+                        backend == "gce"
+                        and not self.params.get("gce_n_local_ssd_disk_db")
+                        and not bundles_local_ssds(self.node.db_node_instance_type)
+                    ):
+                        self.skipTest("the data disk is a persistent disk - skipping this test.")
+                    validator = IOTuneValidator(self.node, backend)
                     validator.validate()
                     send_iotune_results_to_argus(
                         self.test_config.argus_client(), validator.results, self.node, self.params
@@ -298,6 +308,8 @@ class ArtifactsTest(ClusterTester):
             backend != "docker"
             and not self.params.get("nonroot_offline_install")
             and self.node.db_node_instance_type != "t3.micro"
+            # scylla_setup mounts no data disk: /var/lib/scylla is on the root filesystem, mounted without discard
+            and not self.params.get("scylla_setup_no_raid")
         ):
             with self.logged_subtest("verify XFS online discard enabled"):
                 self.verify_xfs_online_discard_enabled()
@@ -391,7 +403,8 @@ class ArtifactsTest(ClusterTester):
             self.node.restart_scylla(verify_up_after=True)
             self.check_scylla()
 
-        if backend != "docker":
+        # scylla_setup writes perftune.yaml only with --setup-nic-and-disks, which needs the data disks
+        if backend != "docker" and not self.params.get("scylla_setup_no_raid"):
             with self.logged_subtest("Check the output of perftune.py"):
                 perftune_checker = PerftuneOutputChecker(self.node)
                 perftune_checker.compare_perftune_results()
@@ -421,7 +434,6 @@ class ArtifactsTest(ClusterTester):
                 scylla_doctor.install_scylla_doctor()
                 scylla_doctor.argus_collect_sd_package()
                 scylla_doctor.run_scylla_doctor_and_collect_results()
-                scylla_doctor.analyze_vitals()
                 scylla_doctor.analyze_and_verify_results()
                 if scylla_doctor.is_full_edition:
                     scylla_doctor.run_analysis_phase()

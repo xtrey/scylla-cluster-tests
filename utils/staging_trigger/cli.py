@@ -1,5 +1,7 @@
 """Click CLI for the staging trigger tool."""
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -9,7 +11,6 @@ import click
 import questionary
 
 from sdcm.utils.common import get_sct_root_path
-
 from utils.staging_trigger.cache import _load_cache, prompt_for_source
 from utils.staging_trigger.constants import (
     DTEST_TOPOLOGY_FLAGS,
@@ -23,8 +24,8 @@ from utils.staging_trigger.interactive import (
     generate_yaml_config,
     prompt_for_params,
 )
-from utils.staging_trigger.job_generation import generate_from_path, generate_job, generate_jobs
 from utils.staging_trigger.jenkins_client import JenkinsJobTrigger
+from utils.staging_trigger.job_generation import generate_from_path, generate_job, generate_jobs
 from utils.staging_trigger.trigger import (
     StagingTrigger,
     detect_preset_from_job_name,
@@ -33,7 +34,6 @@ from utils.staging_trigger.trigger import (
     run_from_config,
     update_pr_description,
 )
-
 
 # ---------------------------------------------------------------------------
 # Shell completion helpers
@@ -48,7 +48,9 @@ class _JobNameType(click.ParamType):
     def shell_complete(self, ctx, param, incomplete):
         folder = (ctx.parent.params.get("folder") if ctx.parent else None) or _default_folder()
         try:
-            client = JenkinsJobTrigger()
+            # The credential messages would land in the middle of the user's shell prompt
+            with contextlib.redirect_stderr(io.StringIO()):
+                client = JenkinsJobTrigger()
             jobs = client.list_jobs_in_folder(folder)
         except Exception:  # noqa: BLE001
             return []
@@ -195,7 +197,7 @@ def trigger(  # noqa: PLR0913, PLR0911, PLR0912, PLR0914
     trigger, dry-run, or export to YAML. Pass job names as arguments to
     skip interactive selection and trigger directly.
 
-    \b
+    \\b
     Examples:
       trigger                                         # interactive browse & trigger
       trigger "longevity*"                            # filter, select, trigger
@@ -368,7 +370,7 @@ def trigger(  # noqa: PLR0913, PLR0911, PLR0912, PLR0914
 def run_config(config_file, dry_run):
     """Trigger jobs defined in a YAML config file.
 
-    \b
+    \\b
     Example YAML:
       folder: scylla-staging/<username>   # optional, defaults to your username
       branch: my-feature-branch
@@ -396,14 +398,11 @@ def _show_trigger_examples(job_names: list[str], branch: str = "", folder: str =
     source_flag = f"--pr {pr}" if pr else f"-b {branch}" if branch else "-b <branch>"
     folder_flag = f"-f {folder} " if folder else ""
 
-    if len(job_names) == 1:
-        name = job_names[0].rsplit("/", 1)[-1]
-        click.echo(f"  python staging_trigger.py {folder_flag}trigger {source_flag} {name}")
-    else:
-        names = " ".join(j.rsplit("/", 1)[-1] for j in job_names[:3])
-        if len(job_names) > 3:
-            names += " ..."
-        click.echo(f"  python staging_trigger.py {folder_flag}trigger {source_flag} {names}")
+    # Keep the group path (e.g. oss/artifacts/): trigger resolves the job as <folder>/<name>.
+    names = " ".join(j.removeprefix(f"{folder}/") for j in job_names[:3])
+    if len(job_names) > 3:
+        names += " ..."
+    click.echo(f"  python staging_trigger.py {folder_flag}trigger {source_flag} {names}")
 
     click.echo()
     click.echo("  Add -n for dry run, -e to edit parameters first.")
@@ -439,7 +438,7 @@ def generate(ctx, pipelines, branch, repo, pr, pipeline_path, suffix, dry_run, o
     PIPELINES are jenkinsfile stems (e.g. "longevity-100gb-4h") or paths
     (e.g. "manager/debian12-manager-sanity") for direct (non-interactive) mode.
 
-    \b
+    \\b
     Examples:
       generate -b my-branch                           # interactive browse
       generate --pr 12345                             # use PR branch
@@ -507,7 +506,7 @@ def generate(ctx, pipelines, branch, repo, pr, pipeline_path, suffix, dry_run, o
 def setup_completion(shell):
     """Print shell completion setup instructions and install the completion script.
 
-    \b
+    \\b
     Detects your current shell automatically, or specify one explicitly:
       setup-completion bash
       setup-completion zsh

@@ -13,7 +13,7 @@
 
 """AzureNode network interface introspection."""
 
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -308,3 +308,36 @@ class TestOsIpv6Fallback:
 
     def test_no_address_at_all_is_empty(self, node):
         assert self.node_with(node, {}, "eth0")._os_ipv6_address() == ""
+
+
+@pytest.fixture(name="node_without_ptr")
+def fixture_node_without_ptr(node, monkeypatch):
+    node.name = "db-node-1"
+    node._private_ip_address_resolved = True
+    node._private_ip_address_cached = "10.180.0.10"
+    monkeypatch.setattr(
+        "sdcm.cluster_azure.resolve_ip_to_dns",
+        Mock(side_effect=ValueError("Unable to resolve IP: [Errno 1] Unknown host")),
+    )
+    return node
+
+
+def test_private_dns_name_falls_back_to_the_node_name_without_a_ptr_record(node_without_ptr):
+    assert node_without_ptr.private_dns_name == "db-node-1"
+
+
+def test_private_dns_name_without_a_ptr_record_raises_when_dns_names_are_on(node_without_ptr):
+    node_without_ptr.use_dns_names = True
+    with pytest.raises(ValueError, match="Unable to resolve IP"):
+        _ = node_without_ptr.private_dns_name
+
+
+@pytest.mark.parametrize("logs_transport,checked", [("vector", True), ("syslog-ng", False)])
+def test_azure_node_checks_vector_only_for_the_vector_transport(logs_transport, checked):
+    node = AzureNode.__new__(AzureNode)
+    node.parent_cluster = Mock(params={"logs_transport": logs_transport})
+
+    with patch.object(AzureNode, "_ensure_vector_is_active") as ensure:
+        node.configure_remote_logging()
+
+    assert ensure.called is checked

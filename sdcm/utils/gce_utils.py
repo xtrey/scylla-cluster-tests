@@ -11,37 +11,40 @@
 #
 # Copyright (c) 2020 ScyllaDB
 
-import os
-import re
+import datetime
 import json
-import random
 import logging
+import os
+import random
+import re
 import time
 import uuid
 from functools import cache, cached_property
-from typing import Any, Callable, List, Literal, TYPE_CHECKING
+from typing import Any, Callable, List, Literal
 
 import google.api_core.exceptions
 from google.api_core import retry as api_core_retry
 from google.api_core.client_options import ClientOptions
-from google.oauth2 import service_account
-from google.cloud import compute_v1
-from google.cloud.compute_v1 import Image
-from google.cloud import storage
 from google.api_core.extended_operation import ExtendedOperation
+from google.cloud import compute_v1, storage
+from google.cloud.compute_v1 import Image
+from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
 from sdcm.keystore import KeyStore
-from sdcm.utils.docker_utils import ContainerManager, DockerClient, DockerException, Container
-
-if TYPE_CHECKING:
-    from sdcm.provision.provisioner import VmArch
+from sdcm.utils.docker_utils import Container, ContainerManager, DockerClient, DockerException
+from sdcm.utils.gce_machine_types import bundles_local_ssds, is_bundled_local_ssd_family
+from sdcm.utils.vm_arch import VmArch
 
 # NOTE: we cannot use neither 'slim' nor 'alpine' versions because we need the 'beta' component be installed.
 GOOGLE_CLOUD_SDK_IMAGE = "google/cloud-sdk:437.0.1"
 
 LOGGER = logging.getLogger(__name__)
 GCLOUD_EXEC_TIMEOUT = 3600  # seconds
+# QA-owned bucket in gcp-sct-project-1 for Scylla coredumps (SCT-1655); `hydra prepare-global-resources`
+# creates it and sets its retention
+COREDUMP_BUCKET = "scylla-sct-coredumps"
+COREDUMP_BUCKET_PROJECT = "gcp-sct-project-1"  # fixed, so runs with any SCT_GCE_PROJECT sign as the same account
 
 
 def gce_instance_name(node_prefix: str, dc_idx: int, node_index: int) -> str:
@@ -77,10 +80,6 @@ def vmarch_to_gcp(arch: "VmArch") -> str:
     Raises:
         ValueError: If architecture is not supported
     """
-    # Lazy import to avoid circular dependency:
-    # gce_utils -> provision.provisioner -> provision.__init__ -> provision.gce -> gce_utils
-    from sdcm.provision.provisioner import VmArch  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
-
     if arch is VmArch.X86:
         return "X86_64"
     elif arch is VmArch.ARM:
@@ -199,6 +198,65 @@ def get_gce_storage_client() -> tuple[storage.Client, dict]:
     info = KeyStore().get_gcp_credentials()
     credentials = service_account.Credentials.from_service_account_info(info)
     return storage.Client(credentials=credentials, **_gce_client_options()), info
+
+
+def _coredump_storage_client() -> tuple[storage.Client, dict]:
+    # always the real GCS: GCE_ENDPOINT_URL (minicloud) points at a Compute emulator, and a signed URL built on it
+    # sends the node's upload there
+    info = KeyStore().get_json(f"{COREDUMP_BUCKET_PROJECT}.json")
+    credentials = service_account.Credentials.from_service_account_info(info)
+    return storage.Client(project=info["project_id"], credentials=credentials), info
+
+
+def sign_coredump_upload_url(blob_name: str, expiration: datetime.timedelta = datetime.timedelta(hours=1)) -> str:
+    """Sign a V4 PUT URL for `blob_name` in COREDUMP_BUCKET, so a node without GCP credentials can upload with curl.
+
+    GCS checks the signature when the request starts, so `expiration` only has to cover the wait
+    before the upload begins, not the upload itself.
+    """
+    storage_client, _ = _coredump_storage_client()
+    blob = storage_client.bucket(COREDUMP_BUCKET).blob(blob_name)
+    return blob.generate_signed_url(version="v4", method="PUT", expiration=expiration)
+
+
+def configure_coredump_bucket(region: str, coldline_after_days: int, retention_days: int) -> None:
+    """Create or update the bucket that Scylla coredumps are uploaded to (SCT-1655).
+
+    New coredumps land in Standard, move to Coldline (the cheapest class for files kept a few months)
+    after `coldline_after_days`, and are deleted after `retention_days`. `region` applies only on creation.
+    Every ScyllaDB employee can read the coredumps, and the SCT service account, which signs the
+    upload URLs, can write them. Safe to re-run: every setting is replaced, not appended.
+    """
+    storage_client, info = _coredump_storage_client()
+    try:
+        bucket = storage_client.create_bucket(COREDUMP_BUCKET, location=region)
+        LOGGER.info("Created bucket gs://%s in %s", COREDUMP_BUCKET, region)
+    except google.api_core.exceptions.Conflict:
+        bucket = storage_client.get_bucket(COREDUMP_BUCKET)
+        if bucket.location.lower() != region.lower():
+            LOGGER.warning(
+                "gs://%s exists in %s; a bucket can't move, so --region is ignored", bucket.name, bucket.location
+            )
+    bucket.iam_configuration.uniform_bucket_level_access_enabled = True
+    bucket.iam_configuration.public_access_prevention = "enforced"
+    bucket.storage_class = "STANDARD"
+    bucket.clear_lifecycle_rules()
+    bucket.add_lifecycle_set_storage_class_rule("COLDLINE", age=coldline_after_days, matches_storage_class=["STANDARD"])
+    bucket.add_lifecycle_delete_rule(age=retention_days)
+    bucket.patch()
+
+    policy = bucket.get_iam_policy(requested_policy_version=3)
+    # GCP stores domain:scylladb.com as the Workspace primary domain (domain:cloudius-systems.com), so the
+    # check below misses it on re-runs; GCP merges the repeated grant, so the policy doesn't grow
+    wanted = {
+        "roles/storage.objectViewer": "domain:scylladb.com",
+        "roles/storage.objectCreator": f"serviceAccount:{info['client_email']}",
+    }
+    for role, member in wanted.items():
+        if not any(b["role"] == role and member in b["members"] for b in policy.bindings):
+            policy.bindings.append({"role": role, "members": {member}})
+    bucket.set_iam_policy(policy)
+    LOGGER.info("gs://%s: delete after %s days, readers and writer set", COREDUMP_BUCKET, retention_days)
 
 
 def create_object_retention_bucket(name: str, region: str) -> storage.Bucket:
@@ -405,13 +463,13 @@ def gce_instance_zone(instance: compute_v1.Instance) -> str:
 
 
 def gce_public_addresses(instance: compute_v1.Instance) -> list[str]:
-    addresses = []
-
-    for interface in instance.network_interfaces:
-        for config in interface.access_configs:
-            addresses.append(str(config.nat_i_p))
-
-    return addresses
+    """A stopped VM keeps its access config but loses its ephemeral IP (`nat_i_p` is empty), so skip it."""
+    return [
+        config.nat_i_p
+        for interface in instance.network_interfaces
+        for config in interface.access_configs
+        if config.nat_i_p
+    ]
 
 
 def gce_private_addresses(instance: compute_v1.Instance) -> list[str]:
@@ -751,7 +809,8 @@ class GceLoggingClient:
     def get_system_events(self, from_: float, until: float):
         """Gets system events logs entries from GCE between time (since -> to).
 
-        Returns list of entries in a form of dictionaries. See example output in unit tests."""
+        Returns list of entries in a form of dictionaries. See example output in unit tests.
+        """
         from_ = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(from_))
         until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until))
         query = {
@@ -1008,6 +1067,7 @@ def create_instance(  # noqa: PLR0913
             (N1, N2, C2, C3) - the same list as
             GceSctRunner.NESTED_VIRTUALIZATION_INSTANCE_FAMILIES. Not supported on E2, H4D,
             the memory-optimized M/X series, or anything on AMD (N2D/C2D/C3D) or Arm silicon.
+
     Returns:
         Instance object.
     """
@@ -1046,12 +1106,19 @@ def create_instance(  # noqa: PLR0913
 
     instance.scheduling = compute_v1.Scheduling()
 
-    # Handle z3-highmem machine type special case
-    # z3-highmem instances have built-in local SSDs and require MIGRATE on host maintenance
-    # They cannot be spot instances because MIGRATE is incompatible with spot VMs
-    if "z3-highmem" in machine_type:
-        instance.scheduling.on_host_maintenance = "MIGRATE"
+    if bundles_local_ssds(machine_type):
+        # The local SSDs come with the machine type, GCE rejects explicitly requested ones on top
         instance.disks = [disk for disk in disks if "-data-local-ssd-" not in disk.device_name]
+
+    if is_bundled_local_ssd_family(machine_type):
+        # z3 and z4d accept only MIGRATE on host maintenance, which a spot VM cannot have
+        if spot:
+            LOGGER.warning(
+                "Machine type %s requires on_host_maintenance=MIGRATE, which a spot VM cannot have; "
+                "requesting it on-demand instead",
+                machine_type,
+            )
+        instance.scheduling.on_host_maintenance = "MIGRATE"
     elif spot:
         # Set the Spot VM setting
         # Spot VMs require on_host_maintenance to be TERMINATE as they cannot live migrate
@@ -1189,7 +1256,6 @@ def gce_set_tags(
     Returns:
         Whatever the operation.result() returns.
     """
-
     request = compute_v1.SetTagsInstanceRequest()
 
     request.tags_resource = instance.tags
@@ -1207,9 +1273,7 @@ def gce_set_tags(
 def gce_check_if_machine_type_supported(
     machine_types_client: compute_v1.MachineTypesClient, machine_type: str, project: str, zone: str
 ):
-    """
-    Check if the given machine type is supported in the given zone.
-    """
+    """Check if the given machine type is supported in the given zone."""
     request = compute_v1.GetMachineTypeRequest()
     request.project = project
     request.zone = zone

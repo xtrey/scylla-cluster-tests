@@ -12,8 +12,7 @@
 # Copyright (c) 2022 ScyllaDB
 
 import logging
-from typing import List, Any
-
+from typing import Any, List
 
 from sdcm.provision import provisioner_factory
 from sdcm.provision.common.fallback import is_region_fallback_enabled
@@ -23,22 +22,27 @@ from sdcm.provision.gce.region_fallback import current_datacenters, is_capacity_
 from sdcm.provision.gce.zone_resolver import GceAZResolver
 from sdcm.provision.helpers.cloud_init import wait_cloud_init_completes
 from sdcm.provision.provisioner import (
+    InstanceConfigurationError,
+    InstanceDefinition,
+    OperationPreemptedError,
     PricingModel,
-    VmInstance,
+    Provisioner,
     ProvisionError,
     ProvisionUnrecoverableError,
-    Provisioner,
-    InstanceDefinition,
-    InstanceConfigurationError,
-    OperationPreemptedError,
+    VmInstance,
 )
 from sdcm.remote import RemoteCmdRunnerBase
 from sdcm.sct_config import SCTConfiguration
+from sdcm.sct_events.system import SpotTerminationEvent
 from sdcm.sct_provision import region_definition_builder
 from sdcm.test_config import TestConfig
 from sdcm.utils.decorators import retrying
+from sdcm.utils.parallel_object import ParallelObject
 
 LOGGER = logging.getLogger(__name__)
+
+MAX_PROVISION_WAIT_WORKERS = 50
+PROVISION_WAIT_TIMEOUT = 30 * 60
 
 
 @retrying(n=3, sleep_time=5, allowed_exceptions=(ProvisionError,))
@@ -76,6 +80,15 @@ def _record_outcome(
         )
 
 
+def _was_reclaimed(provisioner: Provisioner, name: str) -> bool:
+    """`provisioner.was_reclaimed`, answering False when the cloud API fails, so its error never hides the real one."""
+    try:
+        return provisioner.was_reclaimed(name)
+    except Exception:  # noqa: BLE001
+        LOGGER.warning("Could not check whether %s was reclaimed", name, exc_info=True)
+        return False
+
+
 def provision_instances_with_fallback(
     provisioner: Provisioner,
     definitions: List[InstanceDefinition],
@@ -89,19 +102,23 @@ def provision_instances_with_fallback(
     requested = pricing_model.value
     realized = requested
     try:
+        preempted = False
         try:
             provision_with_retry(provisioner, definitions=definitions, pricing_model=pricing_model)
         except OperationPreemptedError:
-            if pricing_model.is_spot() and fallback_on_demand:
-                LOGGER.warning("Spot instances were preempted during provisioning, falling back to on-demand")
-                # Rebinding matters beyond this retry: the `get_or_create_instances` call below is handed
-                # this same variable, and it defaults to spot, so leaving it unchanged would re-create any
-                # uncached definition at exactly the pricing that just failed.
-                pricing_model = PricingModel.ON_DEMAND
-                realized = pricing_model.value
-                provision_with_retry(provisioner, definitions=definitions, pricing_model=pricing_model)
-            else:
+            if not (pricing_model.is_spot() and fallback_on_demand):
                 raise
+            preempted = True
+        # Outside the `except`: a failed on-demand retry must not chain the preemption into its traceback,
+        # or `spot-retry-decision` reads the failure as a spot reclaim (SCT-707).
+        if preempted:
+            LOGGER.warning("Spot instances were preempted during provisioning, falling back to on-demand")
+            # Rebinding matters beyond this retry: the `get_or_create_instances` call below is handed
+            # this same variable, and it defaults to spot, so leaving it unchanged would re-create any
+            # uncached definition at exactly the pricing that just failed.
+            pricing_model = PricingModel.ON_DEMAND
+            realized = pricing_model.value
+            provision_with_retry(provisioner, definitions=definitions, pricing_model=pricing_model)
     except Exception:
         # Report before re-raising: this path raises rather than returning empty, so recording afterwards
         # would mean the total-failure case - the one worth alerting on - is the one never recorded.
@@ -113,7 +130,9 @@ def provision_instances_with_fallback(
     # so a definition that is not in the provisioner cache yet would be re-created at spot pricing -
     # exactly the pricing that just failed.
     provisioned_instances = provisioner.get_or_create_instances(definitions=definitions, pricing_model=pricing_model)
-    for definition, v_m in zip(definitions, provisioned_instances):
+
+    def wait_instance_ready(definition_and_vm: tuple[InstanceDefinition, VmInstance]) -> None:
+        definition, v_m = definition_and_vm
         if definition.use_public_ip:
             hostname = v_m.public_ip_address if v_m.public_ip_address else v_m.private_ip_address
         else:
@@ -124,8 +143,27 @@ def provision_instances_with_fallback(
             "key_file": f"~/.ssh/{v_m.ssh_key_name}",
         }
         remoter = RemoteCmdRunnerBase.create_remoter(**ssh_login_info)
-        wait_cloud_init_completes(remoter=remoter, instance=v_m)
+        try:
+            wait_cloud_init_completes(remoter=remoter, instance=v_m)
+        except Exception:
+            # No node exists yet to watch for reclaims, so ask the cloud, or SCT-707 retries nothing.
+            if pricing_model.is_spot() and _was_reclaimed(provisioner, v_m.name):
+                SpotTerminationEvent(
+                    node=v_m.name, message="Spot VM reclaimed while waiting for cloud-init"
+                ).publish_or_dump(default_logger=LOGGER)
+            raise
         # todo: wait for scylla-machine-image service to complete if instance is scylla-db?
+
+    # Wait for cloud-init on all the nodes at once, at most MAX_PROVISION_WAIT_WORKERS at a time.
+    # wait_cloud_init_completes bounds each of its attempts, so PROVISION_WAIT_TIMEOUT is only a
+    # backstop. A failure on any node fails provisioning once the waits have ended.
+    instance_pairs = list(zip(definitions, provisioned_instances))
+    if instance_pairs:
+        ParallelObject(
+            objects=instance_pairs,
+            timeout=PROVISION_WAIT_TIMEOUT,
+            num_workers=min(len(instance_pairs), MAX_PROVISION_WAIT_WORKERS),
+        ).run(wait_instance_ready, ignore_exceptions=False)
     return provisioned_instances
 
 

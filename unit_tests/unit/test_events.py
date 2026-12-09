@@ -11,25 +11,24 @@
 #
 # Copyright (c) 2020 ScyllaDB
 
-import time
 import logging
-from pathlib import Path
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest import mock
 
 import pytest
 
-from sdcm.exceptions import UnsupportedNemesis, KillNemesis
-from sdcm.sct_events.nodetool import NodetoolEvent
+from sdcm.exceptions import KillNemesis, UnsupportedNemesis
 from sdcm.sct_events import Severity
-from sdcm.sct_events.system import CoreDumpEvent, TestFrameworkEvent, SoftTimeoutEvent
 from sdcm.sct_events.base import EventPeriod
+from sdcm.sct_events.database import DatabaseLogEvent
+from sdcm.sct_events.event_counter import EventCounterContextManager
 from sdcm.sct_events.filters import DbEventsFilter, EventsFilter, EventsSeverityChangerFilter
 from sdcm.sct_events.loaders import YcsbStressEvent
 from sdcm.sct_events.nemesis import DisruptionEvent
-from sdcm.sct_events.database import DatabaseLogEvent
-from sdcm.sct_events.event_counter import EventCounterContextManager
-
+from sdcm.sct_events.nodetool import NodetoolEvent
+from sdcm.sct_events.system import CoreDumpEvent, SoftTimeoutEvent, TestFrameworkEvent
 from unit_tests.lib.real_events import RealEventsTest
 
 LOGGER = logging.getLogger(__name__)
@@ -236,9 +235,7 @@ class TestSctEvents(RealEventsTest):
         assert "critical that should not be lowered #3" in crit_log_content
 
     def test_severity_changer_db_log(self):
-        """
-        See https://github.com/scylladb/scylla-cluster-tests/issues/2115
-        """
+        """See https://github.com/scylladb/scylla-cluster-tests/issues/2115"""
         extra_time_to_expiration = 2
         # 1) Lower DatabaseLogEvent to WARNING for 1 sec.
         with self.wait_for_n_events(self.get_events_logger(), count=5, timeout=3):

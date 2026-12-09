@@ -1,11 +1,17 @@
 """Activating a run against minicloud: reachability probe, env wiring, param validation."""
 
 import os
+from urllib.parse import urlparse
 
 import requests
 
 from sdcm.utils.minicloud.config import MINICLOUD_HEALTH_ACTION, MinicloudError
-from sdcm.utils.minicloud.endpoint import MINICLOUD_PORT, get_minicloud_endpoint
+from sdcm.utils.minicloud.endpoint import (
+    AZURE_BACKENDS,
+    MINICLOUD_PORT,
+    get_minicloud_endpoint,
+    get_minicloud_tls_endpoint,
+)
 from sdcm.utils.session import create_retry_session
 
 
@@ -51,37 +57,50 @@ def check_minicloud_reachability(endpoint: str | None = None, timeout: int = 5) 
         raise RuntimeError(f"minicloud probe against {endpoint} failed: {exc}") from exc
 
 
-def set_minicloud_endpoint_env(endpoint: str, backend: str) -> None:
+def set_minicloud_endpoint_env(endpoint: str, backend: str, ca_bundle: str | None = None) -> None:
     """Point the cloud SDKs at the minicloud endpoint for this process.
 
     Overwrites (never setdefault): a stale AWS_ENDPOINT_URL from an earlier container on
     a different port must not survive, and on GCE backends GCE_ENDPOINT_URL has to be set
     here too — env changes made by an earlier ``start-minicloud`` process never propagate
-    to the next hydra invocation.
+    to the next hydra invocation. Azure backends get the TLS endpoint, plus the CA bundle
+    (when given) so the Azure SDK trusts minicloud certificate.
     """
+    if backend in AZURE_BACKENDS and urlparse(get_minicloud_tls_endpoint(endpoint)).hostname != "localhost":
+        raise MinicloudError(
+            f"the azure backend needs a localhost minicloud endpoint, got {endpoint}: "
+            "minicloud's TLS certificate is issued for localhost only"
+        )
     os.environ["AWS_ENDPOINT_URL"] = endpoint
     os.environ["SCT_MINICLOUD_ENDPOINT_URL"] = endpoint
     if backend in ("gce", "gce-siren"):
         os.environ["GCE_ENDPOINT_URL"] = endpoint
+    if backend in AZURE_BACKENDS:
+        os.environ["AZURE_ENDPOINT_URL"] = get_minicloud_tls_endpoint(endpoint)
+        if ca_bundle:
+            os.environ["REQUESTS_CA_BUNDLE"] = ca_bundle
 
 
 def validate_minicloud_params(params) -> None:
     """Fail fast when a minicloud run is missing the configurations/minicloud.yaml overlay.
 
     The overlay is the single delivery mechanism for the params a minicloud run requires
-    (spot instances, public-IP SSH, KMS and iotune are all unsupported by the emulator). Env
-    exports cannot substitute for it — SCTConfiguration is built before the manager starts — so
-    a config list without the overlay would otherwise fail far from the cause: spot-provisioning
-    errors, SSH to unreachable public IPs, or KMS calls against an endpoint that serves no KMS
-    API.
+    (spot instances, public-IP SSH, iotune and, outside the aws, gce and azure backends, KMS are all
+    unsupported by the emulator). Env exports cannot substitute for it — SCTConfiguration is
+    built before the manager starts — so a config list without the overlay would otherwise fail
+    far from the cause: spot-provisioning errors, SSH to unreachable public IPs, or KMS calls
+    against an endpoint that serves no KMS API. On the aws, gce and azure backends minicloud serves KMS,
+    so a run may turn it on.
     """
     problems = []
     if params.get("instance_provision") != "on_demand":
         problems.append(f"instance_provision={params.get('instance_provision')!r} (need 'on_demand'; no spot market)")
     if params.get("ip_ssh_connections") != "private":
         problems.append(f"ip_ssh_connections={params.get('ip_ssh_connections')!r} (need 'private')")
-    if not params.get("enterprise_disable_kms"):
-        problems.append("enterprise_disable_kms is off (minicloud implements no KMS endpoint)")
+    if not params.get("enterprise_disable_kms") and params.get("cluster_backend") not in ("aws", "gce", "azure"):
+        problems.append(
+            "enterprise_disable_kms is off (minicloud emulates KMS for the aws, gce and azure backends only)"
+        )
     if params.get("force_run_iotune"):
         problems.append("force_run_iotune is on (iotune is pointless against emulated storage)")
     if problems:

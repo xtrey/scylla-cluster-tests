@@ -254,7 +254,8 @@ def test_user_profile_hdr_tag_classified_by_workload_type(hdr_tag, expected_work
 
 def test_user_profile_hdr_tag_unrecognized_op_name_raises():
     """Op names with no write/read keyword are no longer coerced into a 'mixed' guess -
-    they now raise, since the tag must be classifiable on its own."""
+    they now raise, since the tag must be classifiable on its own.
+    """
     builder = _HdrRangeHistogramBuilder(hdr_tags=["simple1-st"], stress_operation="user", start_time=0, end_time=0)
     with pytest.raises(ValueError, match="Failed to detect the workload type"):
         builder._get_workload_type_by_hdr_tag("simple1-st")
@@ -342,3 +343,15 @@ def test_apply_gemini_stress_duration(original_cmd, stress_duration, expected_cm
 )
 def test_extract_gemini_seed(gemini_cmd, expected_seed):
     assert extract_gemini_seed(gemini_cmd) == expected_seed
+
+
+@pytest.mark.parametrize(
+    "mem_total_kib,percent,expected",
+    (
+        (8_000_000, 25, " --memory=2000000k --memory-swap=2000000k"),
+        (8_000_003, 25, " --memory=2000000k --memory-swap=2000000k"),
+        (16_000_000, 100, " --memory=16000000k --memory-swap=16000000k"),
+    ),
+)
+def test_docker_memory_opts(mem_total_kib, percent, expected):
+    assert CassandraStressThread._docker_memory_opts(mem_total_kib, percent) == expected

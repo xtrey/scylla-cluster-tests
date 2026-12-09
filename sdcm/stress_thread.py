@@ -11,28 +11,27 @@
 #
 # Copyright (c) 2019 ScyllaDB
 
+import contextlib
+import logging
 import os
 import re
 import time
-import logging
-import contextlib
-from typing import Any
 from itertools import chain
+from typing import Any
 
 from sdcm.db_stats import get_stress_cmd_params
 from sdcm.loader import CassandraStressExporter, CassandraStressHDRExporter
 from sdcm.prometheus import nemesis_metrics_obj
 from sdcm.provision.helpers.certificate import SCYLLA_SSL_CONF_DIR, c_s_transport_str
 from sdcm.reporting.tooling_reporter import CassandraStressVersionReporter
-from sdcm.sct_events import Severity
-from sdcm.utils.argus import report_stress_command
-from sdcm.utils.common import FileFollowerThread, get_data_dir_path, time_period_str_to_seconds, SoftTimeoutContext
-from sdcm.utils.user_profile import get_profile_content, replace_scylla_qa_internal_path
-from sdcm.sct_events.loaders import CassandraStressEvent, CS_ERROR_EVENTS_PATTERNS, CS_NORMAL_EVENTS_PATTERNS
+from sdcm.sct_events.base import publish_log_line_event
+from sdcm.sct_events.loaders import CS_ERROR_EVENTS_PATTERNS, CS_NORMAL_EVENTS_PATTERNS, CassandraStressEvent
 from sdcm.stress.base import DockerBasedStressThread
+from sdcm.utils.argus import report_stress_command
+from sdcm.utils.common import FileFollowerThread, SoftTimeoutContext, get_data_dir_path, time_period_str_to_seconds
 from sdcm.utils.docker_remote import RemoteDocker
 from sdcm.utils.remote_logger import HDRHistogramFileLogger
-
+from sdcm.utils.user_profile import get_profile_content, replace_scylla_qa_internal_path
 
 LOGGER = logging.getLogger(__name__)
 
@@ -56,19 +55,14 @@ class CassandraStressEventsPublisher(FileFollowerThread):
                 if self.stopped():
                     break
 
-                for pattern, event in chain(CS_NORMAL_EVENTS_PATTERNS, CS_ERROR_EVENTS_PATTERNS):
-                    if self.event_id:
-                        # Connect the event to the stress load
-                        event.event_id = self.event_id
-
-                    if pattern.search(line):
-                        if event.severity == Severity.CRITICAL and not self.stop_test_on_failure:
-                            event = (  # noqa: PLW2901
-                                event.clone()
-                            )  # so we don't change the severity to other stress threads
-                            event.severity = Severity.ERROR
-                        event.add_info(node=self.node, line=line, line_number=line_number).publish()
-                        break  # Stop iterating patterns to avoid creating two events for one line of the log
+                publish_log_line_event(
+                    chain(CS_NORMAL_EVENTS_PATTERNS, CS_ERROR_EVENTS_PATTERNS),
+                    line,
+                    self.node,
+                    line_number,
+                    event_id=self.event_id,
+                    stop_test_on_failure=self.stop_test_on_failure,
+                )
 
 
 class CassandraStressThread(DockerBasedStressThread):
@@ -275,9 +269,7 @@ class CassandraStressThread(DockerBasedStressThread):
 
     @staticmethod
     def _add_errors_option(stress_cmd: str, to_add: list) -> str:
-        """
-        Add suboption to -errors option, if such suboption is there, does not add or change it
-        """
+        """Add suboption to -errors option, if such suboption is there, does not add or change it"""
         to_add = list(to_add)
         current_error_option = next((option for option in stress_cmd.split(" -") if option.startswith("errors ")), None)
         if current_error_option is None:
@@ -325,6 +317,15 @@ class CassandraStressThread(DockerBasedStressThread):
             stress_cmd += f" -log hdrfile={hdr_log_name} interval=10s"
 
         return stress_cmd
+
+    @staticmethod
+    def _docker_memory_opts(mem_total_kib: int, percent: int) -> str:
+        """Build the docker options that limit the memory of the container to `percent` of the loader memory.
+
+        `--memory-swap` is equal to `--memory`, so the container cannot use swap above the limit.
+        """
+        limit_kib = mem_total_kib * percent // 100
+        return f" --memory={limit_kib}k --memory-swap={limit_kib}k"
 
     @staticmethod
     def _safepoint_jvm_opts(container_log_file: str) -> str:
@@ -400,6 +401,15 @@ class CassandraStressThread(DockerBasedStressThread):
                 LOGGER.info("cassandra-stress safepoint log on %s: %s", loader.name, remote_safepoint_log_full_path)
 
             cpu_options = ""
+            memory_options = ""
+            if memory_limit_percent := self.params.get("cs_docker_memory_limit_percent"):
+                mem_total_kib = int(
+                    loader.remoter.run(
+                        "awk '/^MemTotal:/ { print $2 }' /proc/meminfo", ignore_status=False, verbose=False
+                    ).stdout.strip()
+                )
+                memory_options = self._docker_memory_opts(mem_total_kib, memory_limit_percent)
+                LOGGER.info("Limiting cassandra-stress container memory on %s:%s", loader.name, memory_options)
             if jvm_opts_value:
                 jvm_opts = f" -e JVM_OPTS='{jvm_opts_value}'"
                 LOGGER.info("Passing JVM_OPTS to cassandra-stress container: %s", jvm_opts_value)
@@ -407,7 +417,7 @@ class CassandraStressThread(DockerBasedStressThread):
                 loader,
                 self.docker_image_name,
                 command_line="-c 'tail -f /dev/null'",
-                extra_docker_opts=f"{cpu_options} "
+                extra_docker_opts=f"{cpu_options}{memory_options} "
                 "--network=host "
                 "--security-opt seccomp=unconfined "
                 f"--label shell_marker={self.shell_marker}"

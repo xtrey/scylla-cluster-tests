@@ -15,6 +15,13 @@ def no_atexit(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def container_mode(monkeypatch):
+    # The native-process default follows the host OS. Pin it, so a run on a macOS laptop
+    # tests the same container path as the Linux CI. Native-mode tests pass native=True.
+    monkeypatch.setattr("sdcm.utils.minicloud.config.MINICLOUD_NATIVE_DEFAULT", False)
+
+
+@pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
     # MinicloudManager.set_env_overrides() writes straight into os.environ (that is its
     # job - it configures the SCT process). monkeypatch cannot undo what it never saw, so
@@ -25,6 +32,8 @@ def clean_env(monkeypatch):
     monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
     monkeypatch.delenv("GCE_ENDPOINT_URL", raising=False)
     monkeypatch.delenv("SCT_MINICLOUD_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("AZURE_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
     # region resolution reads this; a developer's exported value must not decide what
     # these tests assert
     monkeypatch.delenv("SCT_REGION_NAME", raising=False)
@@ -37,6 +46,13 @@ def clean_env(monkeypatch):
 def no_mem_in_use():
     """Pin the container's memory in use to zero, so no test calls a real docker daemon."""
     with patch("sdcm.utils.minicloud.preflight.container_mem_in_use_gib", return_value=0.0):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def no_running_minicloud():
+    """Pin the running-minicloud lookup to none, so no test probes a real endpoint or docker daemon."""
+    with patch("sdcm.utils.minicloud.manager.MinicloudManager.running_lightweight_cmd", return_value=None):
         yield
 
 

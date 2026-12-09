@@ -13,49 +13,48 @@
 #
 # Copyright (c) 2021 ScyllaDB
 
+import base64
 import logging
 import os
 import random
+import ssl
 import threading
 import time
-import ssl
-import base64
+
 import invoke
 import path
-
 import pytest
 import yaml
 from cassandra.cluster import (
+    EXEC_PROFILE_DEFAULT,
     Cluster,
     ExecutionProfile,
-    EXEC_PROFILE_DEFAULT,
 )
 from cassandra.policies import WhiteListRoundRobinPolicy
 
-from sdcm.cluster_k8s import ScyllaPodCluster, SCYLLA_NAMESPACE, SCYLLA_MANAGER_NAMESPACE, SCYLLA_OPERATOR_NAMESPACE
-from sdcm.mgmt import TaskStatus
-from sdcm.utils.parallel_object import ParallelObject
-from sdcm.utils.k8s import (
-    convert_cpu_units_to_k8s_value,
-    convert_cpu_value_from_k8s_to_units,
-    get_helm_pool_affinity_values,
-    HelmValues,
-    KubernetesOps,
-)
-from sdcm.utils.k8s.chaos_mesh import PodFailureExperiment
-
 from functional_tests.scylla_operator.libs.helpers import (
-    get_scylla_sysctl_value,
-    get_orphaned_services,
-    get_pods_without_probe,
-    get_pods_and_statuses,
-    get_pod_storage_capacity,
     PodStatuses,
+    get_orphaned_services,
+    get_pod_storage_capacity,
+    get_pods_and_statuses,
+    get_pods_without_probe,
+    get_scylla_sysctl_value,
     reinstall_scylla_manager,
     set_scylla_sysctl_value,
     verify_resharding_on_k8s,
     wait_for_resource_absence,
 )
+from sdcm.cluster_k8s import SCYLLA_MANAGER_NAMESPACE, SCYLLA_NAMESPACE, SCYLLA_OPERATOR_NAMESPACE, ScyllaPodCluster
+from sdcm.mgmt import TaskStatus
+from sdcm.utils.k8s import (
+    HelmValues,
+    KubernetesOps,
+    convert_cpu_units_to_k8s_value,
+    convert_cpu_value_from_k8s_to_units,
+    get_helm_pool_affinity_values,
+)
+from sdcm.utils.k8s.chaos_mesh import PodFailureExperiment
+from sdcm.utils.parallel_object import ParallelObject
 
 log = logging.getLogger()
 
@@ -249,10 +248,7 @@ def test_deploy_quasi_multidc_db_cluster(db_cluster: ScyllaPodCluster):  # noqa:
 @pytest.mark.restart_is_used
 @pytest.mark.skip("Disabled due to the https://github.com/scylladb/scylla-operator/issues/797")
 def test_cassandra_rackdc(db_cluster, cassandra_rackdc_properties):
-    """
-    Test of applying cassandra-rackdc.properties via configmap
-    """
-
+    """Test of applying cassandra-rackdc.properties via configmap"""
     with cassandra_rackdc_properties() as props:
         config_map_props = props
     with db_cluster.nodes[0].actual_cassandra_rackdc_properties() as props:
@@ -554,7 +550,6 @@ def test_listen_address(db_cluster):
 @pytest.mark.restart_is_used
 def test_check_operator_operability_when_scylla_crd_is_incorrect(db_cluster):
     """Covers https://github.com/scylladb/scylla-operator/issues/447"""
-
     # NOTE: Create invalid ScyllaCluster which must be failed but not block operator.
     log.info("DEBUG: test_check_operator_operability_when_scylla_crd_is_incorrect")
     cluster_name, target_chart_name, namespace = ("test-empty-storage-capacity",) * 3
@@ -911,9 +906,7 @@ def test_deploy_helm_with_default_values(db_cluster: ScyllaPodCluster):
 
 @pytest.mark.restart_is_used
 def test_rolling_config_change_internode_compression(db_cluster, scylla_yaml):
-    """
-    Cover logic of disrupt_rolling_config_change_internode_compression nemesis
-    """
+    """Cover logic of disrupt_rolling_config_change_internode_compression nemesis"""
     internode_compression_option_name = "internode_compression"
 
     with db_cluster.nodes[0].actual_scylla_yaml() as props:

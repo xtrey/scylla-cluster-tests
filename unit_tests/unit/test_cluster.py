@@ -24,11 +24,24 @@ from types import SimpleNamespace
 import pytest
 from invoke import Result
 
-from sdcm.cluster import BaseCluster, BaseLoaderSet, BaseMonitorSet, BaseNode, BaseScyllaCluster
+from sdcm.cluster import (
+    BaseCluster,
+    BaseLoaderSet,
+    BaseMonitorSet,
+    BaseNode,
+    BaseScyllaCluster,
+    NodeSetupFailed,
+    terminate_on_failure,
+)
+from sdcm.cluster_docker import VectorStoreDockerNode, VectorStoreSetDocker
 from sdcm.db_log_reader import DbLogReader
 from sdcm.exceptions import ExitByEventError, FirewallNotDisabled, WaitForTimeoutError
+from sdcm.kernel_panic_checker import AWSKernelPanicChecker
 from sdcm.provision.common.utils import disable_firewall as disable_firewall_script
 from sdcm.provision.network_configuration import NetworkInterface, ScyllaNetworkConfiguration
+from sdcm.remote import LocalCmdRunner
+from sdcm.remote.agent_cmd_runner import AgentCmdRunner
+from sdcm.sct_config import SCTConfiguration
 from sdcm.sct_events.database import SYSTEM_ERROR_EVENTS_PATTERNS
 from sdcm.sct_events.filters import DbEventsFilter
 from sdcm.sct_events.group_common_events import ignore_upgrade_schema_errors
@@ -38,8 +51,6 @@ from sdcm.utils.common import (
     keyspace_min_max_tokens,
 )
 from sdcm.utils.distro import Distro
-from sdcm.remote import LocalCmdRunner
-from sdcm.sct_config import SCTConfiguration
 from unit_tests.lib.dummy_remote import DummyRemote, LocalNode
 from unit_tests.lib.fake_cluster import DummyDbCluster, DummyNode, DummyScyllaCluster, NodetoolDummyNode
 
@@ -578,9 +589,7 @@ class TestBaseMonitorSet:
         self.monitor_cluster.log = logging
 
     def test_monitoring_version(self):
-        """
-        verify that dev version are mapped to monitor master version
-        """
+        """Verify that dev version are mapped to monitor master version"""
         self.node.remoter = VersionDummyRemote(
             self,
             (
@@ -621,7 +630,7 @@ class TestNodetoolStatus:
         }
 
     def test_can_get_nodetool_status_typical_with_one_space_after_host_id(self):
-        """case for https://github.com/scylladb/scylla-cluster-tests/issues/7274"""
+        """Case for https://github.com/scylladb/scylla-cluster-tests/issues/7274"""
         resp = "Datacenter: datacenter1\n=======================\nStatus=Up/Down\n|/ State=Normal/Leaving/Joining/Moving\n-- Address    Load      Tokens Owns Host ID                              Rack \nUN 172.17.0.2 202.92 KB 256    ?    7b8f86bf-c70c-4246-a273-146057e12431 rack1"
         node = NodetoolDummyNode(resp=resp)
         db_cluster = DummyScyllaCluster([node])
@@ -1158,7 +1167,7 @@ def test_secondary_network_interface_is_never_the_one_used_for_ssh():
 
 
 def test_traffic_control_targets_the_secondary_interface():
-    """tc commands must shape nic 1, resolved the same way the interface nemesis resolves it."""
+    """Tc commands must shape nic 1, resolved the same way the interface nemesis resolves it."""
     node = unittest.mock.MagicMock()
     node.scylla_network_configuration = _network_config_with_broadcast_on_primary()
     node._secondary_network_interface_name = BaseNode._secondary_network_interface_name.__get__(node)
@@ -1266,6 +1275,17 @@ def test_destroy_drops_the_remoter():
     assert node.destroyed is True
 
 
+def test_get_tables_with_sstable_folder():
+    node = unittest.mock.MagicMock()
+    node.remoter.sudo.return_value.stdout = """
+/var/lib/scylla/data/ks/t1-0123456789abcdef0123456789abcdef
+/var/lib/scylla/data/alternator_my-tbl/my-tbl-0123456789abcdef0123456789abcdef
+"""
+
+    assert BaseNode.get_tables_with_sstable_folder(node) == {"ks.t1", "alternator_my-tbl.my-tbl"}
+    node.remoter.sudo.assert_called_once()
+
+
 def test_network_configuration_skips_a_destroyed_node():
     """`ip -j link` must not be attempted against a node whose instance is already gone."""
     node = unittest.mock.MagicMock()
@@ -1307,6 +1327,32 @@ def test_invalidate_ip_address_cache_allows_re_resolution():
     BaseNode.invalidate_ip_address_cache(node)
 
     assert BaseNode.public_ip_address.fget(node) == "34.1.2.3"
+
+
+def test_vector_store_address_follows_the_re_created_container():
+    """The Vector Store reconfiguration destroys the container and runs a new one."""
+    parent_cluster = unittest.mock.MagicMock()
+    parent_cluster.params = {"vector_store_port": 6080}
+    vs_set = unittest.mock.MagicMock()
+    vs_set.run_func_parallel = BaseCluster.run_func_parallel.__get__(vs_set)
+
+    with unittest.mock.patch("sdcm.cluster_docker.ContainerManager") as container_manager:
+        container_manager.get_ip_address.return_value = "172.17.0.4"
+
+        def run_container_with_a_new_address(*_):
+            container_manager.get_ip_address.return_value = "172.17.0.2"
+
+        container_manager.run_container.side_effect = run_container_with_a_new_address
+
+        node = VectorStoreDockerNode(parent_cluster=parent_cluster)
+        vs_set.nodes = [node]
+        assert node.get_vector_store_api_client().base_url == "http://172.17.0.4:6080"
+
+        VectorStoreSetDocker._reconfigure_vector_store_nodes(vs_set)
+
+        assert node.private_ip_address == "172.17.0.2"
+        assert node.vector_store_uri == "http://172.17.0.2:6080"
+        assert node.get_vector_store_api_client().base_url == "http://172.17.0.2:6080"
 
 
 MINICLOUD_BASE_SCYLLA_ARGS = "--blocked-reactor-notify-ms 25 --abort-on-seastar-bad-alloc"
@@ -1370,6 +1416,57 @@ def test_scylla_memory_lock_kept(params):
 def test_minicloud_reserve_memory_is_not_confused_by_an_unrelated_memory_flag():
     args = f"{MINICLOUD_BASE_SCYLLA_ARGS} --max-memory-for-unlimited-query-soft-limit 1M"
     assert _append_minicloud_reserve(args) == f"{args} --reserve-memory 3072M"
+
+
+def _append_cpu_overcommit(args):
+    """Run the polling hook against a stand-in minicloud cluster: it only reads params and logs."""
+    params = {"minicloud_endpoint_url": "http://localhost:5000", "minicloud_scylla_overcommitted_cpu": True}
+    cluster = SimpleNamespace(params=params, log=unittest.mock.MagicMock())
+    return BaseScyllaCluster._append_minicloud_cpu_overcommit(cluster, args)
+
+
+def test_minicloud_cpu_overcommit_args_are_appended():
+    assert _append_cpu_overcommit(MINICLOUD_BASE_SCYLLA_ARGS) == (
+        f"{MINICLOUD_BASE_SCYLLA_ARGS} --idle-poll-time-us 0 --poll-aio 0"
+    )
+
+
+def test_minicloud_cpu_overcommit_keeps_a_test_s_own_polling_flag():
+    args = f"{MINICLOUD_BASE_SCYLLA_ARGS} --poll-aio=1"
+    assert _append_cpu_overcommit(args) == args
+
+
+def test_minicloud_scylla_setup_skips_iotune_and_keeps_a_test_s_own_args():
+    node = SimpleNamespace(
+        parent_cluster=SimpleNamespace(params={"minicloud_endpoint_url": "http://localhost:5000"}),
+        log=unittest.mock.MagicMock(),
+    )
+    assert BaseNode._append_minicloud_no_io_setup(node, "--no-ec2-check") == "--no-ec2-check --no-io-setup"
+
+
+def _install_minicloud_ca(monkeypatch, **params):
+    """Run the real method against a stand-in node and return the commands it ran."""
+    for var in ("AWS_ENDPOINT_URL", "GCE_ENDPOINT_URL", "SCT_MINICLOUD_ENDPOINT_URL"):
+        monkeypatch.delenv(var, raising=False)
+    commands = []
+    node = SimpleNamespace(
+        parent_cluster=SimpleNamespace(params=params),
+        distro=SimpleNamespace(is_rhel_like=False),
+        remoter=SimpleNamespace(sudo=commands.append),
+    )
+    BaseNode.install_minicloud_ca(node)
+    return commands
+
+
+def test_minicloud_ca_goes_into_the_system_trust_store(monkeypatch):
+    assert _install_minicloud_ca(monkeypatch, minicloud_endpoint_url="http://localhost:5000") == [
+        "curl -fsS -o /usr/local/share/ca-certificates/minicloud.crt http://169.254.169.254/minicloud/ca.pem",
+        "update-ca-certificates",
+    ]
+
+
+def test_minicloud_ca_is_not_installed_off_minicloud(monkeypatch):
+    assert _install_minicloud_ca(monkeypatch, minicloud_endpoint_url="") == []
 
 
 # the ruleset the OCI images ship: SSH is accepted, everything else gets an ICMP host-prohibited
@@ -1473,6 +1570,45 @@ def test_verify_firewall_disabled_reports_a_dropping_policy(firewall_node):
 
     with pytest.raises(FirewallNotDisabled, match="INPUT DROP"):
         BaseNode.verify_firewall_disabled(node)
+
+
+CVE_2026_98432_TABLE_DUMP = """\
+table inet cve_2026_98432 {
+	chain input {
+		type filter hook input priority -310; policy accept;
+		ip protocol tcp ip hdrlength > 5 counter packets 0 bytes 0 drop
+	}
+}
+"""
+
+
+def nft_node(nft_ruleset: str) -> BaseNode:
+    node = BaseNode.__new__(BaseNode)
+    node.name, node.log = "test-node", logging.getLogger("test-node")
+    node.remoter = unittest.mock.Mock()
+    node.remoter.sudo.side_effect = lambda command, **_: unittest.mock.Mock(
+        ok=True, return_code=0, stdout=nft_ruleset if "nft list" in command else "", stderr=""
+    )
+    return node
+
+
+def test_verify_firewall_disabled_ignores_the_cve_2026_98432_mitigation():
+    """Its rule drops only TCP with IP options: OCI node setup failed on it in the PR provision test."""
+    BaseNode.verify_firewall_disabled(nft_node(CVE_2026_98432_TABLE_DUMP))
+
+
+def test_verify_firewall_disabled_still_reports_a_table_after_the_mitigation():
+    blocking_table = "table inet filter {\n  chain input { type filter hook input priority 0; policy drop; }\n}\n"
+
+    with pytest.raises(FirewallNotDisabled, match="policy drop"):
+        BaseNode.verify_firewall_disabled(nft_node(CVE_2026_98432_TABLE_DUMP + blocking_table))
+
+
+def test_verify_firewall_disabled_still_reports_the_same_rule_in_another_table():
+    with pytest.raises(FirewallNotDisabled, match="hdrlength"):
+        BaseNode.verify_firewall_disabled(
+            nft_node(CVE_2026_98432_TABLE_DUMP.replace("cve_2026_98432", "someone_elses"))
+        )
 
 
 def test_verify_firewall_disabled_reports_a_dropping_nftables_input_hook():
@@ -1670,3 +1806,302 @@ def test_wait_db_up_says_nothing_about_a_wait_stopped_on_purpose(firewall_node):
         BaseNode.wait_db_up(node, timeout=60)
 
     node.log_cql_unreachable_diagnostics.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "cluster_backend,endpoint,expected",
+    [
+        (
+            "aws",
+            {"name": "s3.{region}.amazonaws.com", "port": 443, "https": True, "aws_region": "{region}"},
+            {"name": "s3.eu-west-1.amazonaws.com", "port": 443, "https": True, "aws_region": "eu-west-1"},
+        ),
+        (
+            "oci",
+            {"name": "https://ns.compat.objectstorage.{region}.oci.customer-oci.com", "aws_region": "{region}"},
+            {"name": "https://ns.compat.objectstorage.us-ashburn-1.oci.customer-oci.com", "aws_region": "us-ashburn-1"},
+        ),
+    ],
+)
+def test_proposed_scylla_yaml_object_storage_endpoint_region(tmp_path, cluster_backend, endpoint, expected):
+    node = DummyNode(
+        name="test_node",
+        parent_cluster=None,
+        base_logdir=str(tmp_path),
+        ssh_login_info=dict(key_file="~/.ssh/scylla_test_id_ed25519"),
+    )
+    node.parent_cluster = DummyDbCluster(nodes=[node])
+    node.parent_cluster.params["cluster_backend"] = cluster_backend
+    node.parent_cluster.params["region_name"] = "eu-west-1 us-east-1"
+    node.parent_cluster.params["oci_region_name"] = ["us-ashburn-1", "us-phoenix-1"]
+    node.parent_cluster.params["append_scylla_yaml"] = {"object_storage_endpoints": [endpoint]}
+    with unittest.mock.patch.object(
+        BaseNode, "_proposed_scylla_yaml_properties", new_callable=unittest.mock.PropertyMock, return_value={}
+    ):
+        scylla_yaml = node.proposed_scylla_yaml
+
+    assert scylla_yaml.object_storage_endpoints == [expected]
+
+
+def test_get_ks_cf_with_most_sstables_counts_with_one_ssh_call():
+    db_cluster = DummyScyllaCluster([])
+    db_cluster.get_non_system_ks_cf_list = unittest.mock.MagicMock(
+        return_value=["ks.t1", "ks.t2", 'ks."MixedCase"', "ks.empty"]
+    )
+    node = unittest.mock.MagicMock()
+    node.remoter.sudo.return_value.stdout = """
+/var/lib/scylla/data/ks/t1-1a2b/me-1-big-Data.db
+/var/lib/scylla/data/ks/t2-3c4d/me-1-big-Data.db
+/var/lib/scylla/data/ks/t2-3c4d/me-2-big-Data.db
+/var/lib/scylla/data/ks/MixedCase-5e6f/me-1-big-Data.db
+/var/lib/scylla/data/ks/MixedCase-5e6f/me-2-big-Data.db
+/var/lib/scylla/data/ks/MixedCase-5e6f/me-3-big-Data.db
+"""
+
+    assert db_cluster.get_ks_cf_with_most_sstables(db_node=node) == 'ks."MixedCase"'
+    node.remoter.sudo.assert_called_once()
+    node.run_nodetool.assert_not_called()
+
+
+def test_get_ks_cf_with_most_sstables_falls_back_to_default():
+    db_cluster = DummyScyllaCluster([])
+    db_cluster.get_non_system_ks_cf_list = unittest.mock.MagicMock(return_value=["ks.empty"])
+    node = unittest.mock.MagicMock()
+    node.remoter.sudo.return_value.stdout = ""
+
+    assert db_cluster.get_ks_cf_with_most_sstables(db_node=node) == "keyspace1.standard1"
+
+
+def _node_to_terminate(tmp_path, node_type, **kwargs):
+    # No scylla_shards attribute: reading it would mean SSH to a node that may be dead
+    return SimpleNamespace(
+        name=f"{node_type}-node-1",
+        node_type=node_type,
+        logdir=str(tmp_path / f"{node_type}-node-1"),
+        ip_address="10.4.0.201",
+        public_ip_address="63.34.198.130",
+        private_ip_address="10.4.0.201",
+        running_nemesis=None,
+        destroy=unittest.mock.Mock(),
+        **kwargs,
+    )
+
+
+def _cluster_terminating(node, tmp_path):
+    return SimpleNamespace(
+        dead_nodes_ip_address_list=[],
+        dead_nodes_list=[],
+        nodes=[node],
+        test_config=unittest.mock.Mock(),
+        logdir=str(tmp_path),
+        params={},
+        log=logging.getLogger(__name__),
+    )
+
+
+def test_terminate_node_of_a_node_that_failed_init_collects_loader_logs_without_ssh(tmp_path, caplog):
+    """SCT-1439: a loader that never got SSH lost its logs to `log_links[0]` and to SSH shard queries."""
+    node = _node_to_terminate(tmp_path, "loader")
+    cluster = _cluster_terminating(node, tmp_path)
+
+    with unittest.mock.patch("sdcm.cluster.LoaderLogCollector") as collector:
+        collector.return_value.collect_node_logs.return_value = []
+        BaseCluster.terminate_node(cluster, node, scylla_shards=0)
+
+    assert collector.call_args.kwargs["cluster_log_type"] == "loader-node-1"
+    collector.return_value.collect_node_logs.assert_called_once_with(local_search_path=node.logdir)
+    cluster.test_config.argus_client.return_value.submit_sct_logs.assert_not_called()
+    assert "No logs were collected for node loader-node-1" in caplog.text
+    assert cluster.dead_nodes_list[0].shards == 0
+    assert cluster.nodes == []
+    node.destroy.assert_called_once()
+
+
+def test_terminate_node_of_a_db_node_reads_its_shards_and_submits_the_logs(tmp_path):
+    node = _node_to_terminate(tmp_path, "db", scylla_shards=8)
+    cluster = _cluster_terminating(node, tmp_path)
+
+    with unittest.mock.patch("sdcm.cluster.ScyllaLogCollector") as collector:
+        collector.return_value.collect_node_logs.return_value = ["https://s3/db-node-1.tar.zst"]
+        BaseCluster.terminate_node(cluster, node)
+
+    assert cluster.dead_nodes_list[0].shards == 8
+    (log_link,) = cluster.test_config.argus_client.return_value.submit_sct_logs.call_args.args[0]
+    assert log_link.log_link == "https://s3/db-node-1.tar.zst"
+
+
+def test_save_console_output_writes_the_console_of_a_node_without_ssh(tmp_path):
+    """The kernel panic checker starts after the SSH wait, so a node that never got SSH had no console log."""
+    with unittest.mock.patch("sdcm.kernel_panic_checker.boto3.client") as ec2:
+        ec2.return_value.get_console_output.return_value = {"Output": "cloud-init: no authorized_keys"}
+        checker = AWSKernelPanicChecker(node_name="loader-node-1", instance_id="i-1", logdir=str(tmp_path))
+        node = SimpleNamespace(
+            kernel_panic_checker=None, _create_kernel_panic_checker=lambda: checker, log=logging.getLogger()
+        )
+        BaseNode.save_console_output(node)
+
+    assert (tmp_path / "console_output.log").read_text() == "cloud-init: no authorized_keys"
+    assert not checker.is_alive()
+
+
+def test_save_console_output_leaves_a_running_checker_alone():
+    running = unittest.mock.Mock()
+    node = SimpleNamespace(kernel_panic_checker=running, _create_kernel_panic_checker=unittest.mock.Mock())
+
+    BaseNode.save_console_output(node)
+
+    running.stop.assert_not_called()
+    node._create_kernel_panic_checker.assert_not_called()
+
+
+def test_terminate_on_failure_saves_the_console_before_terminating():
+    calls = unittest.mock.Mock()
+    node = SimpleNamespace(
+        name="loader-node-1",
+        parent_cluster=calls.cluster,
+        save_console_output=calls.save_console_output,
+        log=logging.getLogger(__name__),
+    )
+
+    @terminate_on_failure
+    def init(self):
+        raise WaitForTimeoutError("Waiting for SSH to be up")
+
+    with pytest.raises(WaitForTimeoutError):
+        init(node)
+
+    assert calls.mock_calls == [
+        unittest.mock.call.save_console_output(),
+        unittest.mock.call.cluster.terminate_node(node, scylla_shards=0),
+    ]
+
+
+def test_wait_ssh_up_timeout_says_why_ssh_is_down():
+    remoter = SimpleNamespace(
+        user="ubuntu", hostname="10.4.0.201", is_up=lambda: False, last_is_up_error=PermissionError("publickey")
+    )
+    node = SimpleNamespace(name="loader-node-1", remoter=remoter)
+
+    with (
+        unittest.mock.patch("sdcm.cluster.adaptive_timeout"),
+        unittest.mock.patch("sdcm.cluster.wait.wait_for", side_effect=WaitForTimeoutError("timeout - 1500 seconds")),
+        pytest.raises(
+            WaitForTimeoutError, match=r"as ubuntu@10\.4\.0\.201, last SSH error: PermissionError\('publickey'\)"
+        ),
+    ):
+        BaseNode.wait_ssh_up(node)
+
+
+def test_wait_ssh_up_timeout_through_the_sct_agent_stays_a_timeout():
+    """The agent remoter records no SSH error: the timeout must not turn into AttributeError."""
+    node = SimpleNamespace(
+        name="loader-node-1", remoter=AgentCmdRunner(hostname="10.4.0.201", api_key="key", port=16000, user="ubuntu")
+    )
+
+    with (
+        unittest.mock.patch("sdcm.cluster.adaptive_timeout"),
+        unittest.mock.patch("sdcm.cluster.wait.wait_for", side_effect=WaitForTimeoutError("timeout - 1500 seconds")),
+        pytest.raises(WaitForTimeoutError, match=r"\(as ubuntu@10\.4\.0\.201\)$"),
+    ):
+        BaseNode.wait_ssh_up(node)
+
+
+VECTOR_JOURNAL = "vector[4710]: ERROR vector::config::loading: Config file not found in path"
+VECTOR_RESET = "systemctl reset-failed vector.service"
+VECTOR_RESTART = "systemctl restart vector.service"
+
+
+@pytest.fixture(name="vector_node")
+def fixture_vector_node(monkeypatch):
+    monkeypatch.setattr("sdcm.cluster.VECTOR_ACTIVE_TIMEOUT", 0.2)
+    monkeypatch.setattr("sdcm.cluster.VECTOR_ACTIVE_CHECK_STEP", 0.05)
+    monkeypatch.setattr("sdcm.cluster.VECTOR_SETTLE_TIME", 0)
+    node = BaseNode.__new__(BaseNode)
+    node.name = "node-1"
+    node.log = unittest.mock.Mock()
+    node.remoter = unittest.mock.Mock()
+    node.remoter.sudo.return_value = SimpleNamespace(stdout=VECTOR_JOURNAL)
+    return node
+
+
+def vector_sudo_commands(node):
+    return [call.args[0] for call in node.remoter.sudo.call_args_list]
+
+
+def test_steady_vector_needs_two_readings_and_no_restart(vector_node):
+    vector_node.remoter.run.return_value = SimpleNamespace(stdout="active\n")
+
+    vector_node._ensure_vector_is_active()
+
+    assert vector_node.remoter.run.call_count == 2
+    vector_node.remoter.sudo.assert_not_called()
+
+
+def test_vector_that_dies_after_its_start_is_restarted(vector_node):
+    readings = iter(["active\n", "failed\n"] * 100)
+
+    def run(*_, **__):
+        if VECTOR_RESTART in vector_sudo_commands(vector_node):
+            return SimpleNamespace(stdout="active\n")
+        return SimpleNamespace(stdout=next(readings))
+
+    vector_node.remoter.run.side_effect = run
+
+    vector_node._ensure_vector_is_active()
+
+    commands = vector_sudo_commands(vector_node)
+    assert commands.count(VECTOR_RESET) == 1 and commands.count(VECTOR_RESTART) == 1
+    assert commands.index(VECTOR_RESET) < commands.index(VECTOR_RESTART)
+
+
+def test_node_setup_fails_when_vector_stays_down(vector_node):
+    vector_node.remoter.run.return_value = SimpleNamespace(stdout="failed\n")
+
+    with pytest.raises(NodeSetupFailed) as error:
+        vector_node._ensure_vector_is_active()
+
+    assert error.value.node is vector_node
+    assert "could not confirm that vector.service is active" in error.value.error_msg
+    assert VECTOR_JOURNAL in error.value.error_msg
+    assert vector_sudo_commands(vector_node).count(VECTOR_RESTART) == 1
+
+
+def test_ssh_drop_ends_in_node_setup_failed(vector_node):
+    vector_node.remoter.run.side_effect = ConnectionError("ssh is down")
+    vector_node.remoter.sudo.side_effect = ConnectionError("ssh is down")
+
+    with pytest.raises(NodeSetupFailed) as error:
+        vector_node._ensure_vector_is_active()
+
+    assert "could not confirm that vector.service is active" in error.value.error_msg
+
+
+def test_every_vector_command_has_a_timeout(vector_node):
+    """A hung SSH or systemctl command must not block the node setup past the waits."""
+    vector_node.remoter.run.return_value = SimpleNamespace(stdout="failed\n")
+
+    with pytest.raises(NodeSetupFailed):
+        vector_node._ensure_vector_is_active()
+
+    calls = vector_node.remoter.run.call_args_list + vector_node.remoter.sudo.call_args_list
+    assert calls and all(call.kwargs.get("timeout") for call in calls)
+
+
+@pytest.mark.parametrize("logs_transport,checked", [("vector", True), ("syslog-ng", False)])
+def test_base_node_checks_vector_only_for_the_vector_transport(logs_transport, checked):
+    node = BaseNode.__new__(BaseNode)
+    node.name = "node-1"
+    node.journal_since = None
+    node.parent_cluster = SimpleNamespace(params={"logs_transport": logs_transport}, ip_ssh_connections=None)
+    node.test_config = unittest.mock.Mock(
+        get_logging_service_host_port=unittest.mock.Mock(return_value=("127.0.0.1", 5003))
+    )
+    node.remoter = unittest.mock.Mock()
+
+    with (
+        unittest.mock.patch("sdcm.cluster.ConfigurationScriptBuilder"),
+        unittest.mock.patch.object(BaseNode, "_ensure_vector_is_active") as ensure,
+    ):
+        node.configure_remote_logging()
+
+    assert ensure.called is checked

@@ -27,7 +27,6 @@ from sdcm.provision.gce import instance_provider
 from sdcm.provision.gce.instance_provider import VirtualMachineProvider
 from sdcm.provision.provisioner import InstanceDefinition, OperationPreemptedError, PricingModel, ProvisionError
 
-
 FAKE_SSH_KEY = SSHKey(name="test_key", public_key=b"ssh-rsa AAAA fake\n", private_key=b"fake-private\n")
 
 
@@ -86,7 +85,6 @@ def fixture_vm_provider():
     with (
         patch.object(provider, "_build_and_insert_instance", return_value=MagicMock()),
         patch("sdcm.provision.gce.instance_provider.wait_for_extended_operation"),
-        patch.object(provider, "_set_instance_labels"),
     ):
         yield provider
 
@@ -106,7 +104,7 @@ def test_running_instance_is_returned_without_waiting(vm_provider, clock):
 
 
 def test_staging_instance_is_waited_for_until_running(vm_provider, clock):
-    """minicloud with a cold image cache: STAGING for the whole download, then RUNNING."""
+    """Minicloud with a cold image cache: STAGING for the whole download, then RUNNING."""
     running = _instance("RUNNING")
     vm_provider._instances_client.get.side_effect = [
         _instance("PROVISIONING"),

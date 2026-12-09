@@ -12,34 +12,33 @@
 # Copyright (c) 2020 ScyllaDB
 
 import pickle
-
 from itertools import chain
 
 import pytest
 from invoke.runners import Result
 
 from sdcm.sct_events import Severity
-from sdcm.sct_events.base import LogEvent
+from sdcm.sct_events.base import LogEvent, find_log_event
 from sdcm.sct_events.loaders import (
-    GeminiStressEvent,
-    CassandraStressEvent,
-    ScyllaBenchEvent,
-    YcsbStressEvent,
-    CassandraHarryEvent,
-    NdBenchStressEvent,
-    CDCReaderStressEvent,
-    KclStressEvent,
-    CassandraStressLogEvent,
-    ScyllaBenchLogEvent,
-    GeminiStressLogEvent,
     CS_ERROR_EVENTS,
-    CS_NORMAL_EVENTS,
-    SCYLLA_BENCH_ERROR_EVENTS,
     CS_ERROR_EVENTS_PATTERNS,
+    CS_NORMAL_EVENTS,
     CS_NORMAL_EVENTS_PATTERNS,
-    SCYLLA_BENCH_NORMAL_EVENTS_PATTERNS,
+    SCYLLA_BENCH_ERROR_EVENTS,
     SCYLLA_BENCH_ERROR_EVENTS_PATTERNS,
     SCYLLA_BENCH_NORMAL_EVENTS,
+    SCYLLA_BENCH_NORMAL_EVENTS_PATTERNS,
+    CassandraHarryEvent,
+    CassandraStressEvent,
+    CassandraStressLogEvent,
+    CDCReaderStressEvent,
+    GeminiStressEvent,
+    GeminiStressLogEvent,
+    KclStressEvent,
+    NdBenchStressEvent,
+    ScyllaBenchEvent,
+    ScyllaBenchLogEvent,
+    YcsbStressEvent,
 )
 
 
@@ -431,14 +430,14 @@ class TestKclStressEvent:
 class TestCassandraStressLogEvent:
     @staticmethod
     def get_event(line, expected_type, expected_severity):
-        for pattern, event in chain(CS_NORMAL_EVENTS_PATTERNS, CS_ERROR_EVENTS_PATTERNS):
-            if pattern.search(line):
-                event.add_info(node="self.node", line=line, line_number=1).dont_publish()
-                assert event.type == expected_type, f'Unexpected event.type {event.type}. Expected "{expected_type}"'
-                assert event.severity == expected_severity, (
-                    f'Unexpected event.severity {event.severity}. Expected "{expected_severity}"'
-                )
-                return
+        if event := find_log_event(chain(CS_NORMAL_EVENTS_PATTERNS, CS_ERROR_EVENTS_PATTERNS), line):
+            event = event.clone()
+            event.add_info(node="self.node", line=line, line_number=1).dont_publish()
+            assert event.type == expected_type, f'Unexpected event.type {event.type}. Expected "{expected_type}"'
+            assert event.severity == expected_severity, (
+                f'Unexpected event.severity {event.severity}. Expected "{expected_severity}"'
+            )
+            return
 
         raise ValueError(
             f"Event is not recognized in the line {line}. Expected exception type is {expected_type},"
@@ -460,7 +459,6 @@ class TestCassandraStressLogEvent:
         """Check that all events are listed in CS_ERROR_EVENTS and CS_NORMAL_EVENTS
         since python3.14 also __annotate_func__ need to be excluded from the dir() output
         """
-
         assert set(dir(CassandraStressLogEvent)) - set(dir(LogEvent)) - {"__annotate_func__"} == {
             ev.type for ev in chain(CS_NORMAL_EVENTS, CS_ERROR_EVENTS)
         }
@@ -516,14 +514,16 @@ class TestCassandraStressLogEvent:
 class TestScyllaBenchLogEvent:
     @staticmethod
     def get_event(line, expected_type, expected_severity):
-        for pattern, event in chain(SCYLLA_BENCH_NORMAL_EVENTS_PATTERNS, SCYLLA_BENCH_ERROR_EVENTS_PATTERNS):
-            if pattern.search(line):
-                event.add_info(node="self.node", line=line, line_number=1).dont_publish()
-                assert event.type == expected_type, f'Unexpected event.type {event.type}. Expected "{expected_type}"'
-                assert event.severity == expected_severity, (
-                    f'Unexpected event.severity {event.severity}. Expected "{expected_severity}"'
-                )
-                return
+        if event := find_log_event(
+            chain(SCYLLA_BENCH_NORMAL_EVENTS_PATTERNS, SCYLLA_BENCH_ERROR_EVENTS_PATTERNS), line
+        ):
+            event = event.clone()
+            event.add_info(node="self.node", line=line, line_number=1).dont_publish()
+            assert event.type == expected_type, f'Unexpected event.type {event.type}. Expected "{expected_type}"'
+            assert event.severity == expected_severity, (
+                f'Unexpected event.severity {event.severity}. Expected "{expected_severity}"'
+            )
+            return
 
         raise ValueError(
             f"Event is not recognized in the line {line}. Expected exception type is {expected_type},"
