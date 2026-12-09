@@ -83,10 +83,6 @@ nemesis_exclude_list:
   - RefreshBigMonkey
   - RefreshMonkey
   - SnapshotOperations
-  - StartStopCleanupCompaction
-  - StartStopMajorCompaction
-  - StartStopScrubCompaction
-  - StartStopValidationCompaction
   # CDC is not supported on logstor:
   - CDCStressorMonkey
   # disk full, logstor behaviour not defined yet (SCYLLADB-1988):
