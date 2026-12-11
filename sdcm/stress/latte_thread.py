@@ -293,6 +293,9 @@ class LatteStressThread(DockerBasedStressThread):
             self.docker_image_name,
             command_line="-c 'tail -f /dev/null'",
             extra_docker_opts=(
+                # The image's soft limit is 1024 open files, and latte keeps one socket per
+                # connection (--connections counts per shard), so a high count stops at ~1000.
+                "--ulimit nofile=262144:262144 "
                 "--network=host "
                 "--security-opt seccomp=unconfined "
                 f"--entrypoint /bin/bash {cpu_options} --label shell_marker={self.shell_marker}"
