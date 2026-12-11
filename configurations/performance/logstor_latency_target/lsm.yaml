@@ -1,0 +1,25 @@
+# LSM arm of the latency-target search (SCYLLADB-7157). Put this file last in a stack that has
+# no enable_logstor.yaml. It keeps the topology and the Seastar flags of enable_logstor.yaml,
+# so that only the storage engine differs between the two arms.
+# The LSM arm runs the same steps, the conditioning step with wait_no_compactions: false
+# included, so LSM is measured with the compaction backlog of 60m of overwrites at 250k ops/s,
+# as logstor is. This is deliberate: both engines start the measured steps from the same history.
+n_db_nodes: 4
+n_loaders: 1
+instance_type_db: 'i4i.4xlarge'
+instance_type_loader: 'c6i.16xlarge'
+simulated_racks: 2
+
+append_scylla_args: '++ --task-quota-ms 0.2 --io-latency-goal-ms 1.0'
+
+# An empty storage_engine creates the default (LSM) table.
+latte_schema_parameters:
+  keyspace: 'keyspace1'
+  table: 'standard1'
+  replication_factor: 2
+  column_count: 10
+  column_size: 200
+  key_size: 48
+  speculative_retry: 'NONE'
+  storage_engine: ''
+  min_per_shard_tablet_count: 64

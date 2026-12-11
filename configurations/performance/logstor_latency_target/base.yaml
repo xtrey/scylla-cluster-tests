@@ -1,0 +1,74 @@
+# Base of the latency-target search (SCYLLADB-7157): for each workload W1-W5 of the engine
+# comparison, find the highest throughput where the P99 of reads and of writes stays at or
+# under 3 ms and at or under 1 ms, first on logstor, then on LSM at the logstor rates.
+#
+# Config stacks (in this order):
+#   logstor: perf-regression-predefined-throughput-steps.yaml, disable_kms.yaml, enable_logstor.yaml,
+#            logstor_latency_target/base.yaml, logstor_latency_target/wN.yaml
+#   LSM:     the same, without enable_logstor.yaml, and with logstor_latency_target/lsm.yaml last
+# Sub-test: test_mixed_gradual_increase_load for every workload (W3 runs only writes).
+# Build: the logstor fix build of the engine comparison (c4a396b4d2, logstor_perf_v5), because
+# it keeps a cached key cached when a write overwrites it (SCYLLADB-7122); without that, the
+# conditioning step evicts the warmed hot set of W4 and W5. The write buffer sync period stays at
+# the build default (0); the report records the build and the period.
+#
+# Each workload runs one latte command with weighted functions (for example read:95,write:5),
+# so the read:write ratio holds at every rate, the unthrottled step included. Two commands with
+# their own rates would keep the ratio only when both are throttled. The cost is one
+# consistency level for both operations: ONE, the read consistency of the other logstor jobs.
+#
+# The default steps of each workload are the conditioning step and one unthrottled step, which
+# gives the ceiling C. The ladder run replaces perf_gradual_throttle_steps with steps at fixed
+# fractions of C (see the wN.yaml files).
+#
+# The commands open 1000 connections per shard (latte --connections counts per Scylla shard),
+# about 1000 x 15 shards x 4 nodes = 60k connections. A shard-aware connection needs a local port
+# that maps to its shard, and latte's default range (49152..65535) has about 16k ports, so the
+# commands widen the range to 1024..65535: about 4.3k ports per shard for 4k connections.
+
+# The steps of this search are rates that no threshold file knows, and the search reads the
+# latencies from Argus, so no step fails on its latency.
+latency_decorator_error_thresholds:
+  mixed:
+    default:
+      P90 write:
+        fixed_limit: null
+      P90 read:
+        fixed_limit: null
+      P99 write:
+        fixed_limit: null
+      P99 read:
+        fixed_limit: null
+
+# Populate 500M rows, each key once. The row shape and the row count set the logstor pool
+# utilization (about 44%), see enable_logstor.yaml.
+prepare_stress_cmd: >-
+  latte schema -P column_count=10 -P column_size=200 -P key_size=48
+  -P speculative_retry="\"NONE\"" -P replication_factor=2
+  data_dir/latte/latte_cs_alike.rn
+
+prepare_write_cmd:
+  - >-
+    latte run --function write --consistency ALL --duration 500000000
+    --threads 32 --concurrency 32 --rate 250000
+    --start-cycle 1 --end-cycle 500000000
+    -P row_count=500000000 -P offset=0
+    -P column_count=10 -P column_size=200 -P key_size=48
+    data_dir/latte/latte_cs_alike.rn
+
+latte_schema_parameters:
+  keyspace: 'keyspace1'
+  table: 'standard1'
+  replication_factor: 2
+  column_count: 10
+  column_size: 200
+  key_size: 48
+  speculative_retry: 'NONE'
+  storage_engine: 'logstor'
+  min_per_shard_tablet_count: 64
+
+perf_stress_keyspace: keyspace1
+perf_stress_table: standard1
+
+# Do not pin the latte command to a rack (no --rack flag).
+rack_aware_loader: false

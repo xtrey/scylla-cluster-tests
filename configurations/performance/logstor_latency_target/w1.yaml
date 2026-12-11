@@ -1,0 +1,28 @@
+# Latency-target search (SCYLLADB-7157), W1: 95:5 read:write, uniform keys. Reads use BYPASS CACHE.
+# Read base.yaml first: it has the config stacks and the method.
+
+# Steps: the 60m conditioning step (only overwrites make dead records, so it is write-heavy;
+# its results are not a measurement), then one unthrottled step for the ceiling C. Each step starts at its own cycle, 1e10 apart (see logstor_uniform_queries.yaml).
+# For the ladder run, replace the unthrottled step with throttled steps at 0.1-0.8 x C, each
+# with rate set, fn_mix 'read:95,write:5', its own start_cycle, a 15m duration and
+# wait_no_compactions: false (the wait between steps does not see logstor compaction, and an
+# idle gap lets logstor free segments before the step).
+perf_gradual_throttle_steps:
+  mixed:
+    - {threads: 64, concurrency: 48, rate: '250000', fn_mix: 'write:2500,read:1',
+       start_cycle: 0, duration: '60m', wait_no_compactions: false}
+    - {threads: 64, concurrency: 48, fn_mix: 'read:95,write:5', start_cycle: 10000000000, duration: '30m'}
+
+perf_gradual_step_duration: {"mixed": '15m'}
+
+# Uniform keys have no hot set to warm.
+stress_cmd_cache_warmup: []
+
+stress_cmd_m:
+  - >-
+    latte run --function $fn_mix --consistency ONE --duration $duration
+    --threads $threads --concurrency $concurrency --connections 1000 --shard-aware-port-range 1024..65535 $throttle
+    --start-cycle $start_cycle
+    -P row_count=500000000 -P offset=0 -P distribution=\"random\"
+    -P column_count=10 -P column_size=200 -P key_size=48 -P bypass_cache=true
+    data_dir/latte/latte_cs_alike.rn
