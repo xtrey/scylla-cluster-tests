@@ -367,6 +367,8 @@ class LatteStressThread(DockerBasedStressThread):
                 result = self.parse_final_output(result)
             except Exception as exc:  # noqa: BLE001
                 self.configure_event_on_failure(stress_event=latte_stress_event, exc=exc)
+                if is_shutdown_panic_after_summary(exc):
+                    result = self.parse_final_output(exc.result)
 
         return loader, result, latte_stress_event
 
@@ -375,11 +377,32 @@ class LatteStressThread(DockerBasedStressThread):
         if (hasattr(exc, "result") and exc.result.failed) and exc.result.exited == 137:
             error_msg = f"Stress killed by test/teardown\n{error_msg}"
             stress_event.severity = Severity.WARNING
+        elif is_shutdown_panic_after_summary(exc):
+            error_msg = f"latte panicked on runtime shutdown after printing its summary\n{error_msg}"
+            stress_event.severity = Severity.WARNING
         elif self.stop_test_on_failure:
             stress_event.severity = Severity.CRITICAL
         else:
             stress_event.severity = Severity.ERROR
         stress_event.add_error(errors=[error_msg])
+
+
+TOKIO_SHUTDOWN_PANIC = "A Tokio 1.x context was found, but it is being shutdown"
+
+
+def is_shutdown_panic_after_summary(exc: Exception) -> bool:
+    """Tell whether latte completed its run and only aborted (exit 134) while its tokio runtime shut down.
+
+    latte 0.54.0 and 0.55.0 hit this at the end of some throttled (--rate) runs. latte prints the summary
+    and flushes the HDR log before its runtime shuts down, so the run's results are complete.
+    """
+    result = getattr(exc, "result", None)
+    return bool(
+        result is not None
+        and result.exited == 134
+        and TOKIO_SHUTDOWN_PANIC in (result.stderr or "")
+        and "SUMMARY STATS" in (result.stdout or "")
+    )
 
 
 def format_stress_cmd_error(exc: Exception) -> str:

@@ -18,11 +18,14 @@ import pytest
 import yaml
 
 from sdcm import sct_abs_path
+from sdcm.sct_events import Severity
+from sdcm.sct_events.loaders import LatteStressEvent
 from sdcm.stress.latte_thread import (
     LatteStressThread,
     find_latte_fn_names,
     find_latte_tags,
     get_latte_operation_type,
+    is_shutdown_panic_after_summary,
 )
 
 pytestmark = [
@@ -77,6 +80,55 @@ def test_05_latte_parse_final_output():
     assert parsed_output["latency mean"] == "2.272"
     assert "op rate" in parsed_output
     assert parsed_output["op rate"] == "160100"
+
+
+SHUTDOWN_PANIC_STDERR = (
+    "thread 'tokio-rt-worker' (155) panicked at tokio-1.54.1/src/runtime/time_alt/timer.rs:37:49:\n"
+    "A Tokio 1.x context was found, but it is being shutdown.\n"
+    "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+    "Aborted (core dumped)\n"
+)
+
+
+def _failed_run(exited, stderr, with_summary=True):
+    with open(sct_abs_path("data_dir/latte_stress_output.log"), "r", encoding="utf-8") as latte_output:
+        stdout = latte_output.read() if with_summary else "no summary\n"
+    result = types.SimpleNamespace(exited=exited, failed=True, stdout=stdout, stderr=stderr)
+    return types.SimpleNamespace(result=result)
+
+
+@pytest.mark.parametrize(
+    "exc, expected",
+    [
+        pytest.param(_failed_run(134, SHUTDOWN_PANIC_STDERR), True, id="shutdown-panic-after-summary"),
+        pytest.param(_failed_run(134, SHUTDOWN_PANIC_STDERR, with_summary=False), False, id="no-summary"),
+        pytest.param(_failed_run(134, "thread 'main' panicked at src/main.rs:1:1:\nboom\n"), False, id="other-panic"),
+        pytest.param(_failed_run(1, SHUTDOWN_PANIC_STDERR), False, id="other-exit-code"),
+        pytest.param(RuntimeError("no result"), False, id="no-result"),
+    ],
+)
+def test_is_shutdown_panic_after_summary(exc, expected):
+    assert is_shutdown_panic_after_summary(exc) is expected
+
+
+@pytest.mark.parametrize(
+    "with_summary, expected_severity",
+    [(True, Severity.WARNING), (False, Severity.CRITICAL)],
+)
+def test_shutdown_panic_severity(with_summary, expected_severity):
+    latte = LatteStressThread(
+        loader_set=["fake-loader"],
+        stress_cmd="fake",
+        timeout=1,
+        node_list=["fake-db-node-1"],
+        params={"cluster_backend": "aws"},
+        stop_test_on_failure=True,
+    )
+    event = LatteStressEvent(node="fake-loader", publish_event=False)
+
+    latte.configure_event_on_failure(event, _failed_run(134, SHUTDOWN_PANIC_STDERR, with_summary=with_summary))
+
+    assert event.severity == expected_severity
 
 
 @pytest.mark.parametrize(
