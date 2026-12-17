@@ -529,6 +529,21 @@ class PerformanceRegressionPredefinedStepsTest(PerformanceRegressionTest):
             workload=workload, test_name="test_dual_engine_mixed_gradual_increase_load (logstor 60% / lsm 40%)"
         )
 
+    @staticmethod
+    def _aggregate_ops_rate(results: list, num_loaders: int, num_commands: int) -> float:
+        # round-robin: 1 cmd/loader, so sum == avg×loaders; additive: distinct cmds, so multiply by loaders.
+        if not results:
+            return 0.0
+
+        def _op_rate(result):
+            try:
+                return float(result.get("op rate", 0) or 0)
+            except TypeError, ValueError:
+                return 0.0
+
+        total = sum(_op_rate(r) for r in results)
+        return total if num_commands == num_loaders else total * num_loaders
+
     def check_latency_during_steps(self, step):
         # TestConfig.latency_results_file() creates the file empty and only
         # latency_calculator_decorator ever fills it in, so it is still empty here whenever the
@@ -623,8 +638,8 @@ class PerformanceRegressionPredefinedStepsTest(PerformanceRegressionTest):
         Run a single stress step with parameters from step_params dict.
 
         Args:
-            stress_cmds: List of stress command templates
-            step_params: Dict with step parameters (threads, concurrency, rate, throttle)
+            stress_cmds:   List of stress command templates
+            step_params:   Dict with step parameters (threads, concurrency, rate, throttle)
             step_duration: Duration for this step
 
         Returns the step's results and, for latency_calculator_decorator, the HDR tags to build
@@ -641,12 +656,8 @@ class PerformanceRegressionPredefinedStepsTest(PerformanceRegressionTest):
                 stress_cmd_to_run = stress_cmd
 
                 # Replace placeholders from step_params dict
-                if "threads" in step_params:
-                    stress_cmd_to_run = stress_cmd_to_run.replace("$threads", str(step_params["threads"]))
-                if "concurrency" in step_params:
-                    stress_cmd_to_run = stress_cmd_to_run.replace("$concurrency", str(step_params["concurrency"]))
-                if "throttle" in step_params:
-                    stress_cmd_to_run = stress_cmd_to_run.replace("$throttle", step_params["throttle"])
+                for param_name, param_value in sorted(step_params.items(), key=lambda item: len(item[0]), reverse=True):
+                    stress_cmd_to_run = stress_cmd_to_run.replace(f"${param_name}", str(param_value))
                 if step_duration is not None:
                     # For latte, --duration accepts an integer iteration count (number of cycles to run)
                     # rather than a time string like cassandra-stress
@@ -905,12 +916,14 @@ class PerformanceRegressionPredefinedStepsTest(PerformanceRegressionTest):
             step_params["throttle"] = self.current_throttle(
                 throttle_step_dict, num_loaders, stress_num, workload.cs_cmd_tmpl[0]
             )
+            step_duration = throttle_step_dict.get("duration", workload.step_duration)
 
             self.log.info(
-                "Run cs command with rate: %s Kops; threads: %s; step name: %s",
+                "Run cs command with rate: %s Kops; threads: %s; step name: %s; duration: %s",
                 throttle_step_dict.get("rate", "unthrottled"),
                 step_params["threads"],
                 current_throttle_step,
+                step_duration,
             )
             run_step = (
                 latency_calculator_decorator(
@@ -927,15 +940,16 @@ class PerformanceRegressionPredefinedStepsTest(PerformanceRegressionTest):
                 results, _ = run_step(
                     stress_cmds=workload.cs_cmd_tmpl,
                     step_params=step_params,
-                    step_duration=workload.step_duration,
+                    step_duration=step_duration,
                 )
             finally:
                 step_done.set()
             self.log.debug("All c-s commands results collected and saved in Argus")
 
-            calculate_result = self._calculate_average_max_latency(results)
             summary_result = self.check_latency_during_steps(step=current_throttle_step)
-            summary_result[current_throttle_step].update({"ops_rate": calculate_result["op rate"] * num_loaders})
+            summary_result[current_throttle_step].update(
+                {"ops_rate": self._aggregate_ops_rate(results, num_loaders, len(workload.cs_cmd_tmpl))}
+            )
             if perf_stat:
                 per_node = perf_stat.result()
                 self._report_perf_stat(per_node, workload.workload_type, current_throttle_step)
@@ -946,7 +960,7 @@ class PerformanceRegressionPredefinedStepsTest(PerformanceRegressionTest):
             # We want 3 minutes (180 sec) wait between steps.
             # In case of "mixed" workflow - wait for compactions finished.
             # In case of "read" workflow -  it just will wait for 3 minutes
-            if workload.wait_no_compactions:
+            if throttle_step_dict.get("wait_no_compactions", workload.wait_no_compactions):
                 if (wait_time := self.wait_no_compactions_running()[0]) < 180:
                     time.sleep(180 - wait_time)
                 self.log.info("All compactions are finished")
