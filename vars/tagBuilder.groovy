@@ -38,6 +38,9 @@ private String GetBillingProjectTag() {
         }
     } catch (ignored) {
     }
+    if (env.SCT_BILLING_PROJECT) {
+        return env.SCT_BILLING_PROJECT
+    }
 
     // Then, try to derive from the JOB_NAME
     def jobName = env.JOB_NAME

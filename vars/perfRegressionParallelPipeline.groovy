@@ -15,7 +15,8 @@ def call(Map pipelineParams) {
             AWS_ACCESS_KEY_ID     = credentials('qa-aws-secret-key-id')
             AWS_SECRET_ACCESS_KEY = credentials('qa-aws-secret-access-key')
             SCT_GCE_PROJECT = "${params.gce_project}"
-            SCT_BILLING_PROJECT = "${params.billing_project}"
+            // shortcut: falls back to the jobfile's billing_project while the finops choice list is unreachable (404); drop when it is fixed
+            SCT_BILLING_PROJECT = "${params.billing_project ?: pipelineParams.get('billing_project', '')}"
         }
         parameters {
             // Cloud Provider Configuration
